@@ -1,4 +1,14 @@
-from lfsr.versioning import compute_identity_key
+import json
+
+import pytest
+
+from lfsr.versioning import (
+    compute_identity_key,
+    get_history_dir,
+    list_versions,
+    load_version,
+    save_version,
+)
 
 
 class TestComputeIdentityKey:
@@ -26,3 +36,108 @@ class TestComputeIdentityKey:
         key = compute_identity_key([1, 1, 0], 2)
         assert len(key["hash"]) == 8
         int(key["hash"], 16)  # raises ValueError if not valid hex
+
+
+def _sample_report():
+    return {
+        "report_type": "reproducibility_report",
+        "generated": "2026-11-26T00:00:00",
+        "seed": None,
+        "configuration": {
+            "coefficients": [1, 1, 0],
+            "field_order": 2,
+            "degree": 3,
+        },
+        "environment": {"timestamp": "2026-11-26T00:00:00"},
+        "results_summary": {
+            "field_order": 2,
+            "lfsr_degree": 3,
+            "max_period": 7,
+            "is_primitive": True,
+        },
+        "reproducibility_instructions": {},
+    }
+
+
+class TestVersionStorage:
+    def test_first_version_is_numbered_1(self, tmp_path):
+        key = compute_identity_key([1, 1, 0], 2)
+        base_dir = str(tmp_path / ".lfsr-versions")
+        version_num = save_version(
+            _sample_report(),
+            key,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=base_dir,
+        )
+        assert version_num == 1
+
+    def test_second_version_is_numbered_2(self, tmp_path):
+        key = compute_identity_key([1, 1, 0], 2)
+        base_dir = str(tmp_path / ".lfsr-versions")
+        save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
+        version_num = save_version(
+            _sample_report(), key, {"algorithm": "brent"}, base_dir=base_dir
+        )
+        assert version_num == 2
+
+    def test_different_identity_starts_at_1_independently(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1], 2)
+        save_version(_sample_report(), key_a, {}, base_dir=base_dir)
+        version_num_b = save_version(_sample_report(), key_b, {}, base_dir=base_dir)
+        assert version_num_b == 1
+
+    def test_saved_version_contains_metadata_and_report_fields(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(
+            _sample_report(),
+            key,
+            {"algorithm": "floyd", "period_only": True, "cli_flags": ["--period-only"]},
+            base_dir=base_dir,
+        )
+        record = load_version(key["label"], 1, base_dir=base_dir)
+        assert record["version_metadata"]["identity_key"] == key["hash"]
+        assert record["version_metadata"]["version_number"] == 1
+        assert record["version_metadata"]["algorithm"] == "floyd"
+        assert record["version_metadata"]["period_only"] is True
+        assert record["version_metadata"]["cli_flags"] == ["--period-only"]
+        assert record["configuration"]["coefficients"] == [1, 1, 0]
+        assert record["results_summary"]["max_period"] == 7
+
+    def test_list_versions_returns_all_sorted(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
+        save_version(_sample_report(), key, {"algorithm": "brent"}, base_dir=base_dir)
+        save_version(_sample_report(), key, {"algorithm": "auto"}, base_dir=base_dir)
+        versions = list_versions(key["label"], base_dir=base_dir)
+        assert len(versions) == 3
+        assert [v["version_metadata"]["version_number"] for v in versions] == [1, 2, 3]
+        assert [v["version_metadata"]["algorithm"] for v in versions] == [
+            "floyd",
+            "brent",
+            "auto",
+        ]
+
+    def test_list_versions_empty_for_unknown_identity(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        assert list_versions("nonexistent_label", base_dir=base_dir) == []
+
+    def test_load_version_raises_for_missing_version(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(_sample_report(), key, {}, base_dir=base_dir)
+        with pytest.raises(FileNotFoundError):
+            load_version(key["label"], 99, base_dir=base_dir)
+
+    def test_version_files_are_real_json_on_disk(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
+        history_dir = get_history_dir(key["label"], base_dir=base_dir)
+        v1_path = f"{history_dir}/v1.json"
+        with open(v1_path) as f:
+            on_disk = json.load(f)
+        assert on_disk["version_metadata"]["algorithm"] == "floyd"
