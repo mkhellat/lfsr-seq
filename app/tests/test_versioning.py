@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -137,7 +138,69 @@ class TestVersionStorage:
         key = compute_identity_key([1, 1, 0], 2)
         save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
         history_dir = get_history_dir(key["label"], base_dir=base_dir)
-        v1_path = f"{history_dir}/v1.json"
+        v1_path = os.path.join(history_dir, "v1.json")
         with open(v1_path) as f:
             on_disk = json.load(f)
         assert on_disk["version_metadata"]["algorithm"] == "floyd"
+
+    def test_missing_index_does_not_overwrite_existing_version(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
+
+        history_dir = get_history_dir(key["label"], base_dir=base_dir)
+        os.remove(os.path.join(history_dir, "index.json"))
+
+        version_num = save_version(
+            _sample_report(), key, {"algorithm": "brent"}, base_dir=base_dir
+        )
+
+        assert version_num == 2
+        v1_record = load_version(key["label"], 1, base_dir=base_dir)
+        assert v1_record["version_metadata"]["algorithm"] == "floyd"
+        v2_record = load_version(key["label"], 2, base_dir=base_dir)
+        assert v2_record["version_metadata"]["algorithm"] == "brent"
+
+    def test_version_metadata_reserved_keys_not_overridden_by_extra(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(
+            _sample_report(),
+            key,
+            {"identity_key": "bogus", "version_number": 999, "algorithm": "floyd"},
+            base_dir=base_dir,
+        )
+        record = load_version(key["label"], 1, base_dir=base_dir)
+        assert record["version_metadata"]["identity_key"] == key["hash"]
+        assert record["version_metadata"]["version_number"] == 1
+
+    def test_list_versions_sorts_numerically_past_nine(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        for i in range(11):
+            save_version(
+                _sample_report(), key, {"algorithm": f"run{i}"}, base_dir=base_dir
+            )
+        versions = list_versions(key["label"], base_dir=base_dir)
+        assert [v["version_metadata"]["version_number"] for v in versions] == list(
+            range(1, 12)
+        )
+
+    def test_list_versions_ignores_non_version_json_files(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        save_version(_sample_report(), key, {"algorithm": "floyd"}, base_dir=base_dir)
+        history_dir = get_history_dir(key["label"], base_dir=base_dir)
+        with open(os.path.join(history_dir, "vnotes.json"), "w") as f:
+            json.dump({"note": "not a version file"}, f)
+        versions = list_versions(key["label"], base_dir=base_dir)
+        assert len(versions) == 1
+
+    def test_malformed_index_raises_clear_error(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        key = compute_identity_key([1, 1, 0], 2)
+        history_dir = get_history_dir(key["label"], base_dir=base_dir)
+        with open(os.path.join(history_dir, "index.json"), "w") as f:
+            f.write("not valid json")
+        with pytest.raises(ValueError, match="Malformed version index"):
+            save_version(_sample_report(), key, {}, base_dir=base_dir)

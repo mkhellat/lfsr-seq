@@ -14,7 +14,10 @@ prior version's exact config).
 import hashlib
 import json
 import os
+import re
 from typing import Any, Dict, List
+
+_VERSION_FILE_RE = re.compile(r"^v(\d+)\.json$")
 
 
 def compute_identity_key(coefficients: List[int], field_order: int) -> Dict[str, str]:
@@ -66,13 +69,35 @@ def _index_path(history_dir: str) -> str:
     return os.path.join(history_dir, "index.json")
 
 
+def _existing_version_numbers(history_dir: str) -> List[int]:
+    numbers = []
+    for entry in os.listdir(history_dir):
+        match = _VERSION_FILE_RE.match(entry)
+        if match:
+            numbers.append(int(match.group(1)))
+    return numbers
+
+
 def _read_next_version(history_dir: str) -> int:
     index_path = _index_path(history_dir)
-    if not os.path.exists(index_path):
-        return 1
-    with open(index_path, encoding="utf-8") as f:
-        index_data = json.load(f)
-    return index_data["next_version"]
+    index_next_version = 1
+    if os.path.exists(index_path):
+        with open(index_path, encoding="utf-8") as f:
+            try:
+                index_data = json.load(f)
+                index_next_version = index_data["next_version"]
+            except (json.JSONDecodeError, KeyError) as exc:
+                raise ValueError(
+                    f"Malformed version index at '{index_path}': {exc}"
+                ) from exc
+
+    # Don't trust the index alone: if it's missing, stale, or out of sync
+    # with what's actually on disk (e.g. a prior process crashed between
+    # writing a version file and updating the index, or the index file
+    # was deleted), fall back to the highest existing version file's
+    # number + 1 so a save never collides with/overwrites a real file.
+    highest_existing = max(_existing_version_numbers(history_dir), default=0)
+    return max(index_next_version, highest_existing + 1)
 
 
 def _write_index(history_dir: str, identity_label: str, next_version: int) -> None:
@@ -109,13 +134,16 @@ def save_version(
 
     record = dict(report)
     record["version_metadata"] = {
+        **version_metadata_extra,
         "identity_key": identity_key["hash"],
         "version_number": version_number,
-        **version_metadata_extra,
     }
 
     version_path = os.path.join(history_dir, f"v{version_number}.json")
-    with open(version_path, "w", encoding="utf-8") as f:
+    # Exclusive creation ("x"): if a version file with this number already
+    # exists (stale/out-of-sync index, or a numbering collision), fail
+    # loudly with FileExistsError instead of silently overwriting history.
+    with open(version_path, "x", encoding="utf-8") as f:
         json.dump(record, f, indent=2, ensure_ascii=False)
         f.write("\n")
 
@@ -172,7 +200,7 @@ def list_versions(
 
     versions = []
     for entry in os.listdir(history_dir):
-        if entry.startswith("v") and entry.endswith(".json"):
+        if _VERSION_FILE_RE.match(entry):
             with open(os.path.join(history_dir, entry), encoding="utf-8") as f:
                 versions.append(json.load(f))
 
