@@ -253,3 +253,50 @@ def diff_versions(record_a: Dict[str, Any], record_b: Dict[str, Any]) -> Dict[st
     }
 
     return {"added": added, "changed": changed, "removed": removed}
+
+
+def get_version_config(record: Dict[str, Any], as_cli: bool = False) -> str:
+    """
+    Retrieve a prior version's exact config, for re-running it later.
+
+    This is "rollback" in the sense of re-running the analysis as it
+    was configured then -- NOT a file-system revert, and NOT a
+    checkpoint/resume mechanism (LFSR analyses in this codebase are
+    fast, single-process, non-interruptible computations).
+
+    Args:
+        record: A version record (as returned by load_version())
+        as_cli: If False (default), return the configuration as a
+            pretty-printed JSON string. If True, return a ready-to-paste
+            CLI invocation string instead.
+
+    Returns:
+        Either a JSON string of the configuration, or a CLI invocation
+        string. The CLI form uses a literal "<coeffs_csv_file>"
+        placeholder for the first positional argument, since a version
+        record stores parsed coefficients, not the original CSV file
+        path -- the user must supply a real CSV file containing the
+        same coefficients to actually re-run this configuration.
+    """
+    config = record.get("configuration", {})
+
+    if not as_cli:
+        return json.dumps(config, indent=2, ensure_ascii=False)
+
+    metadata = record.get("version_metadata", {})
+    field_order = config.get("field_order", "")
+
+    parts = ["lfsr-seq", "<coeffs_csv_file>", str(field_order)]
+
+    algorithm = metadata.get("algorithm")
+    if algorithm and algorithm != "auto":
+        parts.extend(["--algorithm", algorithm])
+
+    if metadata.get("period_only"):
+        parts.append("--period-only")
+
+    for flag in metadata.get("cli_flags", []):
+        if flag not in parts:
+            parts.append(flag)
+
+    return " ".join(parts)

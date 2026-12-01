@@ -7,6 +7,7 @@ from lfsr.versioning import (
     compute_identity_key,
     diff_versions,
     get_history_dir,
+    get_version_config,
     list_versions,
     load_version,
     save_version,
@@ -281,3 +282,32 @@ class TestDiffVersions:
         record_b = _record_with(results_overrides={"new_field": "value"})
         diff = diff_versions(record_a, record_b)
         assert diff["added"]["new_field"] == "value"
+
+
+class TestGetVersionConfig:
+    def test_json_form_contains_configuration(self):
+        record = _record_with(config_overrides={"coefficients": [1, 1, 0]})
+        output = get_version_config(record, as_cli=False)
+        parsed = json.loads(output)
+        assert parsed["coefficients"] == [1, 1, 0]
+
+    def test_cli_form_contains_gf_order_positional(self):
+        record = _record_with(config_overrides={"field_order": 2})
+        output = get_version_config(record, as_cli=True)
+        assert "<coeffs_csv_file>" in output
+        assert " 2 " in output or output.endswith(" 2")
+
+    def test_cli_form_includes_algorithm_flag(self):
+        record = _record_with(metadata_overrides={"algorithm": "brent"})
+        output = get_version_config(record, as_cli=True)
+        assert "--algorithm brent" in output
+
+    def test_cli_form_includes_period_only_flag_when_true(self):
+        record = _record_with(metadata_overrides={"period_only": True})
+        output = get_version_config(record, as_cli=True)
+        assert "--period-only" in output
+
+    def test_cli_form_omits_period_only_flag_when_false(self):
+        record = _record_with(metadata_overrides={"period_only": False})
+        output = get_version_config(record, as_cli=True)
+        assert "--period-only" not in output
