@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 import sys
-from typing import Optional, TextIO
+from typing import Dict, Optional, TextIO
 
 from lfsr import __version__
 from lfsr._sage_discovery import ensure_sage_importable
@@ -1320,6 +1320,7 @@ def cli_main() -> None:
                         compute_identity_key,
                         diff_versions,
                         get_version_config,
+                        list_annotations,
                         list_versions,
                         load_version,
                     )
@@ -1336,12 +1337,29 @@ def cli_main() -> None:
                                 file=output_file,
                             )
                         else:
+                            annotations = list_annotations(
+                                identity_key["label"], base_dir=args.version_history_dir
+                            )
+                            counts_by_version: Dict[int, int] = {}
+                            for a in annotations:
+                                counts_by_version[a["version"]] = (
+                                    counts_by_version.get(a["version"], 0) + 1
+                                )
                             for v in versions:
                                 meta = v["version_metadata"]
+                                version_number = meta["version_number"]
+                                suffix = ""
+                                count = counts_by_version.get(version_number, 0)
+                                if count:
+                                    plural = (
+                                        "annotation" if count == 1 else "annotations"
+                                    )
+                                    suffix = f" ({count} {plural})"
                                 print(
-                                    f"Version {meta['version_number']}: "
+                                    f"Version {version_number}: "
                                     f"algorithm={meta.get('algorithm')} "
-                                    f"period_only={meta.get('period_only')}",
+                                    f"period_only={meta.get('period_only')}"
+                                    f"{suffix}",
                                     file=output_file,
                                 )
 

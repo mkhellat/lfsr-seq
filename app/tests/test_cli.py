@@ -1659,6 +1659,63 @@ class TestCliMainVersioning:
         assert len(label_dirs) == 1
         assert not (label_dirs[0] / "v2.json").exists()
 
+    def test_list_versions_shows_annotation_count_when_present(
+        self, monkeypatch, tmp_path
+    ):
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text("1,1,0\n")
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--benchmark"])
+        cli_main()
+
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "1",
+                "note one",
+                "--author",
+                "A",
+            ],
+        )
+        cli_main()
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "1",
+                "note two",
+                "--author",
+                "B",
+            ],
+        )
+        cli_main()
+
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--list-versions"])
+        cli_main()
+
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "Version 1:" in out_content
+        assert "(2 annotations)" in out_content
+
+    def test_list_versions_no_suffix_when_zero_annotations(self, monkeypatch, tmp_path):
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text("1,1,0\n")
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--benchmark"])
+        cli_main()
+
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--list-versions"])
+        cli_main()
+
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "Version 1:" in out_content
+        assert "annotations)" not in out_content
+
     def test_diff_versions_shows_algorithm_change(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"
         csv_file.write_text("1,1,0\n")
