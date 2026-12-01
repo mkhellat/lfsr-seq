@@ -40,6 +40,10 @@ class TestComputeIdentityKey:
         assert len(key["hash"]) == 8
         int(key["hash"], 16)  # raises ValueError if not valid hex
 
+    def test_known_answer_hash_and_label(self):
+        key = compute_identity_key([1, 1, 0], 2)
+        assert key == {"hash": "81b1f3b4", "label": "gf2_deg3_81b1f3b4"}
+
 
 def _sample_report():
     return {
