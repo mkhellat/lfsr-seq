@@ -1648,7 +1648,15 @@ class TestCliMainVersioning:
         cli_main()
 
         out_content = self._out_text(tmp_path, csv_file)
-        assert "1" in out_content  # version 1 listed somewhere in the output
+        assert "Version 1:" in out_content
+
+        # Prove the early-exit actually fired (lookup-only, no re-analysis):
+        # if --list-versions had instead fallen through to the tracking
+        # block, it would have saved a second version record.
+        version_dir = tmp_path / ".lfsr-versions"
+        label_dirs = list(version_dir.iterdir())
+        assert len(label_dirs) == 1
+        assert not (label_dirs[0] / "v2.json").exists()
 
     def test_diff_versions_shows_algorithm_change(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"

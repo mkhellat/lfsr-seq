@@ -797,7 +797,7 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
 
     theoretical_group.add_argument(
         "--diff-versions",
-        type=str,
+        type=int,
         nargs=2,
         metavar=("VERSION_A", "VERSION_B"),
         help="Compare two version numbers for the given LFSR (no analysis is run).",
@@ -805,7 +805,7 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
 
     theoretical_group.add_argument(
         "--rollback-version",
-        type=str,
+        type=int,
         metavar="VERSION",
         help="Print a prior version's config, for re-running it (no analysis is run).",
     )
@@ -1279,12 +1279,12 @@ def cli_main() -> None:
                         version_a, version_b = args.diff_versions
                         record_a = load_version(
                             identity_key["label"],
-                            int(version_a),
+                            version_a,
                             base_dir=args.version_history_dir,
                         )
                         record_b = load_version(
                             identity_key["label"],
-                            int(version_b),
+                            version_b,
                             base_dir=args.version_history_dir,
                         )
                         diff = diff_versions(record_a, record_b)
@@ -1293,10 +1293,10 @@ def cli_main() -> None:
                             file=output_file,
                         )
 
-                    if args.rollback_version:
+                    if args.rollback_version is not None:
                         record = load_version(
                             identity_key["label"],
-                            int(args.rollback_version),
+                            args.rollback_version,
                             base_dir=args.version_history_dir,
                         )
                         print(get_version_config(record), file=output_file)
