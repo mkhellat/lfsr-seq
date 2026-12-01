@@ -366,31 +366,37 @@ class TestAnnotations:
         assert [a["text"] for a in annotations] == ["first", "second"]
 
     def test_annotations_on_different_versions_both_present(self, tmp_path):
-        identity_key, base_dir = self._make_identity_with_versions(tmp_path, n_versions=2)
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=2
+        )
 
-        add_annotation(identity_key["label"], 2, "note on v2", "Jane", base_dir=base_dir)
-        add_annotation(identity_key["label"], 1, "note on v1", "Jane", base_dir=base_dir)
+        add_annotation(
+            identity_key["label"], 2, "note on v2", "Jane", base_dir=base_dir
+        )
+        add_annotation(
+            identity_key["label"], 1, "note on v1", "Jane", base_dir=base_dir
+        )
 
         annotations = list_annotations(identity_key["label"], base_dir=base_dir)
         assert len(annotations) == 2
         assert [a["version"] for a in annotations] == [1, 2]  # sorted by version
 
     def test_add_annotation_nonexistent_version_raises(self, tmp_path):
-        identity_key, base_dir = self._make_identity_with_versions(tmp_path, n_versions=1)
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=1
+        )
 
         with pytest.raises(FileNotFoundError):
-            add_annotation(
-                identity_key["label"], 99, "note", "Jane", base_dir=base_dir
-            )
+            add_annotation(identity_key["label"], 99, "note", "Jane", base_dir=base_dir)
 
     def test_add_annotation_nonexistent_version_does_not_write_file(self, tmp_path):
-        identity_key, base_dir = self._make_identity_with_versions(tmp_path, n_versions=1)
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=1
+        )
         history_dir = os.path.join(base_dir, identity_key["label"])
         annotations_path = os.path.join(history_dir, "annotations.json")
 
         with pytest.raises(FileNotFoundError):
-            add_annotation(
-                identity_key["label"], 99, "note", "Jane", base_dir=base_dir
-            )
+            add_annotation(identity_key["label"], 99, "note", "Jane", base_dir=base_dir)
 
         assert not os.path.exists(annotations_path)
