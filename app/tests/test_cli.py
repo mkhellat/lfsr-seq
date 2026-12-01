@@ -1703,6 +1703,46 @@ class TestCliMainVersioning:
         assert "Version 1:" in out_content
         assert "(2 annotations)" in out_content
 
+        # Tighter check: the count suffix must be on the SAME line as the
+        # version header, not merely present somewhere in the output.
+        matching_lines = [
+            line
+            for line in out_content.splitlines()
+            if line.startswith("Version 1:") and line.endswith("(2 annotations)")
+        ]
+        assert len(matching_lines) == 1
+
+    def test_list_versions_shows_singular_annotation_wording(
+        self, monkeypatch, tmp_path
+    ):
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text("1,1,0\n")
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--benchmark"])
+        cli_main()
+
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "1",
+                "note one",
+                "--author",
+                "A",
+            ],
+        )
+        cli_main()
+
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--list-versions"])
+        cli_main()
+
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "Version 1:" in out_content
+        assert "(1 annotation)" in out_content
+        assert "(1 annotations)" not in out_content
+
     def test_list_versions_no_suffix_when_zero_annotations(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"
         csv_file.write_text("1,1,0\n")
@@ -1908,6 +1948,38 @@ class TestCliMainVersioning:
         captured = capsys.readouterr()
         assert "No version 99 found" in captured.err
 
+    def test_annotate_version_non_integer_version_errors_cleanly(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "abc",
+                "a note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert (
+            "ERROR: --annotate-version requires an integer version number, "
+            "got 'abc'" in captured.err
+        )
+        assert "Traceback" not in captured.err
+
     def test_annotate_version_does_not_require_full_analysis(
         self, tmp_path, monkeypatch, capsys
     ):
@@ -1971,6 +2043,9 @@ class TestCliMainVersioning:
         )
         cli_main()
 
+        captured = capsys.readouterr()
+        assert "Annotation added to version 1." in captured.out
+
         from lfsr.versioning import compute_identity_key, list_annotations
 
         identity_key = compute_identity_key([1, 1, 0], 2)
@@ -1978,6 +2053,49 @@ class TestCliMainVersioning:
         assert len(annotations) == 1
         assert annotations[0]["version"] == 1
         assert annotations[0]["text"] == "created during this run"
+        assert annotations[0]["author"] == "Test Author"
+
+    def test_annotate_alone_triggers_theoretical_branch_and_attaches(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # --annotate with NO other theoretical flag (no --benchmark, etc.)
+        # must still trigger a tracked analysis run and attach the note --
+        # previously it was silently dropped because args.annotate was
+        # absent from the branch-selection elif.
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        history_dir = tmp_path / ".lfsr-versions"
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--annotate",
+                "note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()
+
+        from lfsr.versioning import (
+            compute_identity_key,
+            list_annotations,
+            list_versions,
+        )
+
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        versions = list_versions(identity_key["label"], base_dir=str(history_dir))
+        assert len(versions) == 1
+
+        annotations = list_annotations(identity_key["label"], base_dir=str(history_dir))
+        assert len(annotations) == 1
+        assert annotations[0]["version"] == 1
+        assert annotations[0]["text"] == "note"
         assert annotations[0]["author"] == "Test Author"
 
     def test_annotate_with_no_track_version_errors_at_parse_time(
@@ -2032,3 +2150,8 @@ class TestCliMainVersioning:
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
         assert "No author identity found" in captured.err
+
+        # Author resolution must fail before save_version() ever runs, so
+        # no orphaned/unconfirmed version record is left on disk.
+        version_dir = tmp_path / ".lfsr-versions"
+        assert not version_dir.exists()

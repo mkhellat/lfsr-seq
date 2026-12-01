@@ -400,3 +400,19 @@ class TestAnnotations:
             add_annotation(identity_key["label"], 99, "note", "Jane", base_dir=base_dir)
 
         assert not os.path.exists(annotations_path)
+
+    def test_annotations_json_on_disk_shape_is_annotations_list(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(tmp_path)
+
+        add_annotation(
+            identity_key["label"], 1, "first note", "Jane Doe", base_dir=base_dir
+        )
+
+        history_dir = os.path.join(base_dir, identity_key["label"])
+        annotations_path = os.path.join(history_dir, "annotations.json")
+        with open(annotations_path, encoding="utf-8") as f:
+            on_disk = json.load(f)
+
+        assert set(on_disk.keys()) == {"annotations"}
+        assert isinstance(on_disk["annotations"], list)
+        assert on_disk["annotations"][0]["text"] == "first note"

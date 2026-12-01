@@ -1031,7 +1031,7 @@ def _resolve_author(args) -> str:
         name = result.stdout.strip()
         if result.returncode == 0 and name:
             return name
-    except FileNotFoundError:
+    except OSError:
         pass  # git itself not installed/on PATH
 
     print(
@@ -1078,6 +1078,8 @@ def cli_main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+
+        annotate_author = _resolve_author(args) if args.annotate else None
 
         input_file_name = args.input_file
         gf_order = args.gf_order
@@ -1272,6 +1274,7 @@ def cli_main() -> None:
                 or args.diff_versions
                 or args.rollback_version is not None
                 or args.annotate_version
+                or args.annotate
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1391,16 +1394,25 @@ def cli_main() -> None:
 
                     if args.annotate_version:
                         version_str, annotation_text = args.annotate_version
+                        try:
+                            version_num = int(version_str)
+                        except ValueError:
+                            print(
+                                "ERROR: --annotate-version requires an integer "
+                                f"version number, got '{version_str}'",
+                                file=sys.stderr,
+                            )
+                            sys.exit(1)
                         author = _resolve_author(args)
                         add_annotation(
                             identity_key["label"],
-                            int(version_str),
+                            version_num,
                             annotation_text,
                             author,
                             base_dir=args.version_history_dir,
                         )
                         if not args.quiet:
-                            print(f"Annotation added to version {version_str}.")
+                            print(f"Annotation added to version {version_num}.")
 
                     if not args.quiet:
                         print(f"Version lookup written to: {output_file_name}")
@@ -1574,14 +1586,15 @@ def cli_main() -> None:
                         base_dir=args.version_history_dir,
                     )
                     if args.annotate:
-                        author = _resolve_author(args)
                         add_annotation(
                             identity_key["label"],
                             version_number,
                             args.annotate,
-                            author,
+                            annotate_author,
                             base_dir=args.version_history_dir,
                         )
+                        if not args.quiet:
+                            print(f"Annotation added to version {version_number}.")
                     if not args.no_progress:
                         print(
                             f"Saved as version {version_number} ({identity_key['label']})",
