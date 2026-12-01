@@ -295,8 +295,4 @@ def get_version_config(record: Dict[str, Any], as_cli: bool = False) -> str:
     if metadata.get("period_only"):
         parts.append("--period-only")
 
-    for flag in metadata.get("cli_flags", []):
-        if flag not in parts:
-            parts.append(flag)
-
     return " ".join(parts)
