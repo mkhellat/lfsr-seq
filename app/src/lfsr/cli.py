@@ -1207,7 +1207,7 @@ def cli_main() -> None:
                 or args.reproducibility_report
                 or args.list_versions
                 or args.diff_versions
-                or args.rollback_version
+                or args.rollback_version is not None
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1245,7 +1245,11 @@ def cli_main() -> None:
                 # identity key, not a full analysis run -- short-circuit
                 # here, before analyze_lfsr() (expensive, SageMath-dependent)
                 # runs below.
-                if args.list_versions or args.diff_versions or args.rollback_version:
+                if (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                ):
                     from lfsr.versioning import (
                         compute_identity_key,
                         diff_versions,
@@ -1300,6 +1304,9 @@ def cli_main() -> None:
                             base_dir=args.version_history_dir,
                         )
                         print(get_version_config(record), file=output_file)
+
+                    if not args.quiet:
+                        print(f"Version lookup written to: {output_file_name}")
 
                     return
 
