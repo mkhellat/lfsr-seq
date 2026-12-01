@@ -10,6 +10,7 @@ lfsr-seq tool.
 
 import argparse
 import datetime
+import json
 import os
 import sys
 from typing import Optional, TextIO
@@ -765,6 +766,50 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         help="Generate reproducibility report (specify output file).",
     )
 
+    theoretical_group.add_argument(
+        "--track-version",
+        dest="track_version",
+        action="store_true",
+        default=True,
+        help="Save a version record of this analysis for later comparison/rollback (default: on).",
+    )
+
+    theoretical_group.add_argument(
+        "--no-track-version",
+        dest="track_version",
+        action="store_false",
+        help="Disable version tracking for this run.",
+    )
+
+    theoretical_group.add_argument(
+        "--version-history-dir",
+        type=str,
+        metavar="DIR",
+        default=".lfsr-versions",
+        help="Directory for version history storage (default: .lfsr-versions).",
+    )
+
+    theoretical_group.add_argument(
+        "--list-versions",
+        action="store_true",
+        help="List version history for the given LFSR (no analysis is run).",
+    )
+
+    theoretical_group.add_argument(
+        "--diff-versions",
+        type=int,
+        nargs=2,
+        metavar=("VERSION_A", "VERSION_B"),
+        help="Compare two version numbers for the given LFSR (no analysis is run).",
+    )
+
+    theoretical_group.add_argument(
+        "--rollback-version",
+        type=int,
+        metavar="VERSION",
+        help="Print a prior version's config, for re-running it (no analysis is run).",
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -1160,6 +1205,9 @@ def cli_main() -> None:
                 or args.compare_known
                 or args.benchmark
                 or args.reproducibility_report
+                or args.list_versions
+                or args.diff_versions
+                or args.rollback_version is not None
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1192,6 +1240,75 @@ def cli_main() -> None:
                 # Use first set of coefficients
                 coefficients = coeffs_list[0]
                 gf_order_int = int(args.gf_order)
+
+                # Lookup-only versioning operations: these only need the
+                # identity key, not a full analysis run -- short-circuit
+                # here, before analyze_lfsr() (expensive, SageMath-dependent)
+                # runs below.
+                if (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                ):
+                    from lfsr.versioning import (
+                        compute_identity_key,
+                        diff_versions,
+                        get_version_config,
+                        list_versions,
+                        load_version,
+                    )
+
+                    identity_key = compute_identity_key(coefficients, gf_order_int)
+
+                    if args.list_versions:
+                        versions = list_versions(
+                            identity_key["label"], base_dir=args.version_history_dir
+                        )
+                        if not versions:
+                            print(
+                                f"No version history for {identity_key['label']}",
+                                file=output_file,
+                            )
+                        else:
+                            for v in versions:
+                                meta = v["version_metadata"]
+                                print(
+                                    f"Version {meta['version_number']}: "
+                                    f"algorithm={meta.get('algorithm')} "
+                                    f"period_only={meta.get('period_only')}",
+                                    file=output_file,
+                                )
+
+                    if args.diff_versions:
+                        version_a, version_b = args.diff_versions
+                        record_a = load_version(
+                            identity_key["label"],
+                            version_a,
+                            base_dir=args.version_history_dir,
+                        )
+                        record_b = load_version(
+                            identity_key["label"],
+                            version_b,
+                            base_dir=args.version_history_dir,
+                        )
+                        diff = diff_versions(record_a, record_b)
+                        print(
+                            json.dumps(diff, indent=2, ensure_ascii=False),
+                            file=output_file,
+                        )
+
+                    if args.rollback_version is not None:
+                        record = load_version(
+                            identity_key["label"],
+                            args.rollback_version,
+                            base_dir=args.version_history_dir,
+                        )
+                        print(get_version_config(record), file=output_file)
+
+                    if not args.quiet:
+                        print(f"Version lookup written to: {output_file_name}")
+
+                    return
 
                 # Perform analysis to get results
                 seq_dict, period_dict, max_period, periods_sum, C, CS, d = analyze_lfsr(
@@ -1328,6 +1445,38 @@ def cli_main() -> None:
                         f"Reproducibility report saved to {args.reproducibility_report}",
                         file=output_file,
                     )
+
+                # Version tracking
+                if args.track_version:
+                    from lfsr.reproducibility import generate_reproducibility_report
+                    from lfsr.versioning import compute_identity_key, save_version
+
+                    analysis_config_for_version = {
+                        "coefficients": coefficients,
+                        "field_order": args.gf_order,
+                        "degree": len(coefficients),
+                    }
+                    report_json = generate_reproducibility_report(
+                        analysis_results, analysis_config_for_version
+                    )
+                    report_dict = json.loads(report_json)
+                    identity_key = compute_identity_key(coefficients, gf_order_int)
+                    version_metadata_extra = {
+                        "algorithm": args.algorithm,
+                        "period_only": args.period_only,
+                        "cli_flags": sys.argv[1:],
+                    }
+                    version_number = save_version(
+                        report_dict,
+                        identity_key,
+                        version_metadata_extra,
+                        base_dir=args.version_history_dir,
+                    )
+                    if not args.no_progress:
+                        print(
+                            f"Saved as version {version_number} ({identity_key['label']})",
+                            file=output_file,
+                        )
             # Check if ML features requested
             elif (
                 args.predict_period
