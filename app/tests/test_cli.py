@@ -1889,3 +1889,89 @@ class TestCliMainVersioning:
         identity_key = compute_identity_key([1, 1, 0], 2)
         versions = list_versions(identity_key["label"], base_dir=str(history_dir))
         assert len(versions) == 1  # still just v1, no new version created
+
+    def test_annotate_attaches_to_version_just_created(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        history_dir = tmp_path / ".lfsr-versions"
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--benchmark",
+                "--annotate",
+                "created during this run",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()
+
+        from lfsr.versioning import compute_identity_key, list_annotations
+
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        annotations = list_annotations(identity_key["label"], base_dir=str(history_dir))
+        assert len(annotations) == 1
+        assert annotations[0]["version"] == 1
+        assert annotations[0]["text"] == "created during this run"
+        assert annotations[0]["author"] == "Test Author"
+
+    def test_annotate_with_no_track_version_errors_at_parse_time(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--benchmark",
+                "--no-track-version",
+                "--annotate",
+                "should fail",
+                "--author",
+                "Test Author",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "--annotate requires version tracking" in captured.err
+
+    def test_annotate_no_author_resolvable_errors_cleanly(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        # No --author passed, and git config user.name is forced empty by
+        # pointing HOME/GIT_CONFIG at an empty temp location so no real
+        # developer-machine git identity leaks into the test.
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty_gitconfig"))
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "empty_gitconfig"))
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_file), "2", "--benchmark", "--annotate", "a note"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "No author identity found" in captured.err

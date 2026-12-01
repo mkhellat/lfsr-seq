@@ -826,6 +826,13 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         help="Author name for --annotate/--annotate-version (default: git config user.name).",
     )
 
+    theoretical_group.add_argument(
+        "--annotate",
+        type=str,
+        metavar="TEXT",
+        help="Attach a note to the version this run creates (requires tracking on).",
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -1064,6 +1071,13 @@ def cli_main() -> None:
     """
     try:
         args = parse_args()
+
+        if args.annotate and not args.track_version:
+            print(
+                "ERROR: --annotate requires version tracking; remove --no-track-version",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
         input_file_name = args.input_file
         gf_order = args.gf_order
@@ -1514,7 +1528,11 @@ def cli_main() -> None:
                 # Version tracking
                 if args.track_version:
                     from lfsr.reproducibility import generate_reproducibility_report
-                    from lfsr.versioning import compute_identity_key, save_version
+                    from lfsr.versioning import (
+                        add_annotation,
+                        compute_identity_key,
+                        save_version,
+                    )
 
                     analysis_config_for_version = {
                         "coefficients": coefficients,
@@ -1537,6 +1555,15 @@ def cli_main() -> None:
                         version_metadata_extra,
                         base_dir=args.version_history_dir,
                     )
+                    if args.annotate:
+                        author = _resolve_author(args)
+                        add_annotation(
+                            identity_key["label"],
+                            version_number,
+                            args.annotate,
+                            author,
+                            base_dir=args.version_history_dir,
+                        )
                     if not args.no_progress:
                         print(
                             f"Saved as version {version_number} ({identity_key['label']})",
