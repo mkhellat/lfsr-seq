@@ -147,6 +147,7 @@ cython_debug/
 *.csv.out
 *.out
 strange.csv.out
+.lfsr-versions/
 
 # Build artifacts
 *.tar.gz
