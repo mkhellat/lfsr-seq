@@ -12,6 +12,7 @@ right functions and produces sane output/exit codes.
 """
 
 import json
+import sys
 
 import pytest
 
@@ -1779,3 +1780,112 @@ class TestCliMainVersioning:
 
         captured = capsys.readouterr()
         assert captured.out == ""
+
+    def test_annotate_version_adds_annotation_to_existing_version(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        history_dir = tmp_path / ".lfsr-versions"
+        monkeypatch.chdir(tmp_path)
+
+        # Create v1 via a normal tracked run first.
+        monkeypatch.setattr(
+            sys, "argv", ["lfsr-seq", str(csv_file), "2", "--benchmark"]
+        )
+        cli_main()
+        capsys.readouterr()  # discard first run's output
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "1",
+                "a manual note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()
+
+        captured = capsys.readouterr()
+        assert "Annotation added to version 1" in captured.out
+
+        from lfsr.versioning import compute_identity_key, list_annotations
+
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        annotations = list_annotations(identity_key["label"], base_dir=str(history_dir))
+        assert len(annotations) == 1
+        assert annotations[0]["text"] == "a manual note"
+        assert annotations[0]["author"] == "Test Author"
+
+    def test_annotate_version_nonexistent_version_errors_cleanly(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "99",
+                "a note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "No version 99 found" in captured.err
+
+    def test_annotate_version_does_not_require_full_analysis(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Same early-exit property the other lookup flags already have:
+        # annotating an existing version must not create a new one.
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        history_dir = tmp_path / ".lfsr-versions"
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys, "argv", ["lfsr-seq", str(csv_file), "2", "--benchmark"]
+        )
+        cli_main()
+        capsys.readouterr()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--annotate-version",
+                "1",
+                "a note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()
+        capsys.readouterr()
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        versions = list_versions(identity_key["label"], base_dir=str(history_dir))
+        assert len(versions) == 1  # still just v1, no new version created

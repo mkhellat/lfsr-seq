@@ -12,6 +12,7 @@ import argparse
 import datetime
 import json
 import os
+import subprocess
 import sys
 from typing import Optional, TextIO
 
@@ -810,6 +811,21 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         help="Print a prior version's config, for re-running it (no analysis is run).",
     )
 
+    theoretical_group.add_argument(
+        "--annotate-version",
+        type=str,
+        nargs=2,
+        metavar=("VERSION", "TEXT"),
+        help="Attach a note to an existing version, by number (no analysis is run).",
+    )
+
+    theoretical_group.add_argument(
+        "--author",
+        type=str,
+        metavar="NAME",
+        help="Author name for --annotate/--annotate-version (default: git config user.name).",
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -984,6 +1000,39 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         parser.error("Cannot specify both --verbose and --quiet")
 
     return parsed_args
+
+
+def _resolve_author(args) -> str:
+    """
+    Resolve the author name for an annotation.
+
+    Resolution order: --author flag (if passed) > `git config
+    user.name` > hard error. Never silently falls back to the OS
+    username or a placeholder -- an unresolvable author is a user
+    error, not something to paper over.
+    """
+    if args.author:
+        return args.author
+
+    try:
+        result = subprocess.run(
+            ["git", "config", "user.name"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        name = result.stdout.strip()
+        if result.returncode == 0 and name:
+            return name
+    except FileNotFoundError:
+        pass  # git itself not installed/on PATH
+
+    print(
+        "ERROR: No author identity found. Set 'git config user.name' or "
+        'pass --author "Name".',
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def cli_main() -> None:
@@ -1208,6 +1257,7 @@ def cli_main() -> None:
                 or args.list_versions
                 or args.diff_versions
                 or args.rollback_version is not None
+                or args.annotate_version
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1249,8 +1299,10 @@ def cli_main() -> None:
                     args.list_versions
                     or args.diff_versions
                     or args.rollback_version is not None
+                    or args.annotate_version
                 ):
                     from lfsr.versioning import (
+                        add_annotation,
                         compute_identity_key,
                         diff_versions,
                         get_version_config,
@@ -1304,6 +1356,19 @@ def cli_main() -> None:
                             base_dir=args.version_history_dir,
                         )
                         print(get_version_config(record), file=output_file)
+
+                    if args.annotate_version:
+                        version_str, annotation_text = args.annotate_version
+                        author = _resolve_author(args)
+                        add_annotation(
+                            identity_key["label"],
+                            int(version_str),
+                            annotation_text,
+                            author,
+                            base_dir=args.version_history_dir,
+                        )
+                        if not args.quiet:
+                            print(f"Annotation added to version {version_str}.")
 
                     if not args.quiet:
                         print(f"Version lookup written to: {output_file_name}")
