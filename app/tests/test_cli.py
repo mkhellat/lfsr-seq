@@ -1721,3 +1721,61 @@ class TestCliMainVersioning:
 
         assert custom_dir.is_dir()
         assert not (tmp_path / ".lfsr-versions").exists()
+
+    def test_lookup_only_flags_print_pointer_to_stdout(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text("1,1,0\n")
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [str(csv_file), "2", "--benchmark", "--algorithm", "floyd"],
+        )
+        cli_main()
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [str(csv_file), "2", "--benchmark", "--algorithm", "brent"],
+        )
+        cli_main()
+        capsys.readouterr()  # discard stdout from the two tracked runs above
+
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [
+                str(csv_file),
+                "2",
+                "--list-versions",
+                "--diff-versions",
+                "1",
+                "2",
+                "--rollback-version",
+                "1",
+            ],
+        )
+        cli_main()
+
+        captured = capsys.readouterr()
+        expected_out_file = str(csv_file) + ".out"
+        assert captured.out.strip() == f"Version lookup written to: {expected_out_file}"
+
+    def test_lookup_only_flags_print_nothing_when_quiet(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text("1,1,0\n")
+        self._run(monkeypatch, tmp_path, [str(csv_file), "2", "--benchmark"])
+        cli_main()
+        capsys.readouterr()  # discard stdout from the tracked run above
+
+        self._run(
+            monkeypatch,
+            tmp_path,
+            [str(csv_file), "2", "--list-versions", "--quiet"],
+        )
+        cli_main()
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
