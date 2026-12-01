@@ -206,3 +206,50 @@ def list_versions(
 
     versions.sort(key=lambda v: v["version_metadata"]["version_number"])
     return versions
+
+
+_DIFFABLE_METADATA_FIELDS = ("algorithm", "period_only", "cli_flags")
+
+
+def _diffable_fields(record: Dict[str, Any]) -> Dict[str, Any]:
+    fields = dict(record.get("configuration", {}))
+    fields.update(record.get("results_summary", {}))
+    metadata = record.get("version_metadata", {})
+    for key in _DIFFABLE_METADATA_FIELDS:
+        if key in metadata:
+            fields[key] = metadata[key]
+    return fields
+
+
+def diff_versions(record_a: Dict[str, Any], record_b: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compare two version records' meaningful fields.
+
+    Compares configuration, the diffable subset of version_metadata
+    (algorithm, period_only, cli_flags -- NOT identity_key or
+    version_number, which are never meaningful diff content), and
+    results_summary. Environment/platform/timestamp fields are
+    excluded, since every run has a different timestamp and that noise
+    isn't analytically meaningful.
+
+    Args:
+        record_a: The "before" version record
+        record_b: The "after" version record
+
+    Returns:
+        Dict with "added" (fields in b but not a), "changed" (fields in
+        both, with different values, as {"from": ..., "to": ...}), and
+        "removed" (fields in a but not b)
+    """
+    fields_a = _diffable_fields(record_a)
+    fields_b = _diffable_fields(record_b)
+
+    added = {k: v for k, v in fields_b.items() if k not in fields_a}
+    removed = {k: v for k, v in fields_a.items() if k not in fields_b}
+    changed = {
+        k: {"from": fields_a[k], "to": fields_b[k]}
+        for k in fields_a
+        if k in fields_b and fields_a[k] != fields_b[k]
+    }
+
+    return {"added": added, "changed": changed, "removed": removed}

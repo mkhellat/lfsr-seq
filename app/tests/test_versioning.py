@@ -5,6 +5,7 @@ import pytest
 
 from lfsr.versioning import (
     compute_identity_key,
+    diff_versions,
     get_history_dir,
     list_versions,
     load_version,
@@ -204,3 +205,79 @@ class TestVersionStorage:
             f.write("not valid json")
         with pytest.raises(ValueError, match="Malformed version index"):
             save_version(_sample_report(), key, {}, base_dir=base_dir)
+
+
+def _record_with(
+    config_overrides=None, metadata_overrides=None, results_overrides=None
+):
+    record = _sample_report()
+    record["version_metadata"] = {
+        "identity_key": "abc12345",
+        "version_number": 1,
+        "algorithm": "floyd",
+        "period_only": False,
+        "cli_flags": [],
+    }
+    if config_overrides:
+        record["configuration"].update(config_overrides)
+    if metadata_overrides:
+        record["version_metadata"].update(metadata_overrides)
+    if results_overrides:
+        record["results_summary"].update(results_overrides)
+    return record
+
+
+class TestDiffVersions:
+    def test_identical_records_produce_empty_diff(self):
+        record = _record_with()
+        diff = diff_versions(record, record)
+        assert diff == {"added": {}, "changed": {}, "removed": {}}
+
+    def test_algorithm_change_is_surfaced(self):
+        record_a = _record_with(metadata_overrides={"algorithm": "floyd"})
+        record_b = _record_with(metadata_overrides={"algorithm": "brent"})
+        diff = diff_versions(record_a, record_b)
+        assert diff["changed"]["algorithm"] == {"from": "floyd", "to": "brent"}
+
+    def test_results_summary_change_is_surfaced(self):
+        record_a = _record_with(results_overrides={"max_period": 7})
+        record_b = _record_with(results_overrides={"max_period": 15})
+        diff = diff_versions(record_a, record_b)
+        assert diff["changed"]["max_period"] == {"from": 7, "to": 15}
+
+    def test_configuration_change_is_surfaced(self):
+        record_a = _record_with(config_overrides={"coefficients": [1, 1, 0]})
+        record_b = _record_with(config_overrides={"coefficients": [1, 0, 1]})
+        diff = diff_versions(record_a, record_b)
+        assert diff["changed"]["coefficients"] == {
+            "from": [1, 1, 0],
+            "to": [1, 0, 1],
+        }
+
+    def test_identity_key_and_version_number_excluded_from_diff(self):
+        record_a = _record_with(metadata_overrides={"version_number": 1})
+        record_b = _record_with(metadata_overrides={"version_number": 2})
+        diff = diff_versions(record_a, record_b)
+        assert "version_number" not in diff["changed"]
+        assert "identity_key" not in diff["changed"]
+
+    def test_environment_and_timestamp_excluded_from_default_diff(self):
+        record_a = _sample_report()
+        record_a["version_metadata"] = {
+            "identity_key": "x",
+            "version_number": 1,
+            "algorithm": "floyd",
+        }
+        record_a["environment"] = {"timestamp": "2026-01-01T00:00:00"}
+        record_a["generated"] = "2026-01-01T00:00:00"
+        record_b = dict(record_a)
+        record_b["environment"] = {"timestamp": "2026-11-26T00:00:00"}
+        record_b["generated"] = "2026-11-26T00:00:00"
+        diff = diff_versions(record_a, record_b)
+        assert diff == {"added": {}, "changed": {}, "removed": {}}
+
+    def test_added_field_is_surfaced(self):
+        record_a = _record_with()
+        record_b = _record_with(results_overrides={"new_field": "value"})
+        diff = diff_versions(record_a, record_b)
+        assert diff["added"]["new_field"] == "value"
