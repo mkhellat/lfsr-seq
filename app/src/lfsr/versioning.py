@@ -355,14 +355,24 @@ def add_annotation(
 
 
 def list_annotations(
-    identity_label: str, base_dir: str = DEFAULT_HISTORY_DIR
+    identity_label: str, base_dir: str = DEFAULT_HISTORY_DIR, sort: bool = True
 ) -> List[Dict[str, Any]]:
     """
-    List all annotations for an identity, sorted by (version, timestamp).
+    List all annotations for an identity.
 
     Args:
         identity_label: The identity's human-readable label
         base_dir: Root directory holding all identities' history
+        sort: If True (default), sort by (version, timestamp) -- this is
+            the right order for display/query purposes, but it is NOT
+            the same as "order added", since add_annotation() lets a
+            caller annotate any existing version at any time (e.g. an
+            older version can be annotated again after a newer version
+            already has annotations). If False, return annotations in
+            their raw on-disk append order instead -- the order callers
+            doing count-based incremental processing (e.g. db_export.py)
+            must use, since that's the only order new vs. already-seen
+            annotations can be told apart by position.
 
     Returns:
         Empty list if this identity has no annotations.json yet.
@@ -375,7 +385,8 @@ def list_annotations(
     with open(annotations_path, encoding="utf-8") as f:
         annotations = json.load(f)["annotations"]
 
-    annotations.sort(key=lambda a: (a["version"], a["timestamp"]))
+    if sort:
+        annotations.sort(key=lambda a: (a["version"], a["timestamp"]))
     return annotations
 
 

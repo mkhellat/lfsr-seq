@@ -159,12 +159,21 @@ def export_to_sqlite(
     try:
         ensure_schema(conn)
 
-        for identity_label in list_identities(base_dir=version_history_dir):
-            _export_one_identity(
-                conn, identity_label, version_history_dir, include_raw_results
-            )
-
-        conn.commit()
+        # Sort for a deterministic export order: list_identities() comes
+        # from a plain os.listdir(), whose order is filesystem-dependent
+        # and not guaranteed -- a deterministic order also means a
+        # partial-failure run always commits the same set of identities
+        # given the same on-disk state, rather than depending on
+        # directory iteration order.
+        for identity_label in sorted(list_identities(base_dir=version_history_dir)):
+            try:
+                _export_one_identity(
+                    conn, identity_label, version_history_dir, include_raw_results
+                )
+            except Exception as exc:
+                raise ValueError(
+                    f"export failed for identity '{identity_label}': {exc}"
+                ) from exc
     finally:
         conn.close()
 
@@ -175,9 +184,26 @@ def _export_one_identity(
     version_history_dir: str,
     include_raw_results: bool,
 ) -> None:
+    """
+    Export one identity's new data and commit it.
+
+    Commits once, at the end of this function, so that this identity's
+    data rows and its _export_state bookkeeping row always stay in sync
+    with each other -- but so that a LATER identity's export failure
+    (raised by the caller, export_to_sqlite) does not roll back this
+    identity's already-successful work.
+    """
     state = get_export_state(conn, identity_label)
     versions = list_versions(identity_label, base_dir=version_history_dir)
-    annotations = list_annotations(identity_label, base_dir=version_history_dir)
+    # Use append (on-disk) order, NOT list_annotations()'s default sorted
+    # order, for incremental slicing: add_annotation() always appends to
+    # annotations.json regardless of which (possibly older) version
+    # number the annotation is about, so "the last N in sorted order" is
+    # not the same set as "the N most-recently-appended" once an older
+    # version is annotated again after newer annotations already exist.
+    annotations = list_annotations(
+        identity_label, base_dir=version_history_dir, sort=False
+    )
 
     new_versions = [
         v
@@ -216,6 +242,8 @@ def _export_one_identity(
         last_raw_results_version_exported=last_raw_results_version_exported,
         last_annotation_count_exported=len(annotations),
     )
+
+    conn.commit()
 
 
 def _export_raw_results(
@@ -270,7 +298,8 @@ def _export_raw_results(
         except Exception as exc:
             print(
                 f"WARNING: raw-results re-analysis failed for "
-                f"{identity_label} version {version_number}: {exc}",
+                f"{identity_label} version {version_number}: {exc} "
+                f"(this version will not be retried on future runs)",
                 file=sys.stderr,
             )
 
@@ -315,13 +344,21 @@ def _insert_version_row(
             meta["version_number"],
             record.get("generated", ""),
             meta.get("algorithm"),
-            int(bool(meta.get("period_only"))),
+            (
+                None
+                if meta.get("period_only") is None
+                else int(bool(meta.get("period_only")))
+            ),
             str(config.get("field_order", "")),
             config.get("degree"),
             str(results.get("field_order", "")),
             results.get("lfsr_degree"),
             results.get("max_period"),
-            int(bool(results.get("is_primitive"))),
+            (
+                None
+                if results.get("is_primitive") is None
+                else int(bool(results.get("is_primitive")))
+            ),
         ),
     )
 

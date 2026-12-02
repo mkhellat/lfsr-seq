@@ -1035,6 +1035,9 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
     ):
         parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
 
+    if parsed_args.export_db_raw_results and not parsed_args.export_db:
+        parser.error("--export-db-raw-results requires --export-db")
+
     return parsed_args
 
 

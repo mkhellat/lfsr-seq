@@ -2281,3 +2281,15 @@ class TestExportDb:
             cli_main()
 
         assert exc_info.value.code == 2  # argparse's own usage-error exit code
+
+    def test_export_db_raw_results_without_export_db_is_rejected(self, monkeypatch):
+        # Regression test for the whole-branch review's Finding 5:
+        # --export-db-raw-results alone (no --export-db) used to fall
+        # through to the generic "required: INPUT_FILE, GF_ORDER" error,
+        # which doesn't explain the real problem.
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", "--export-db-raw-results"])
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 2
