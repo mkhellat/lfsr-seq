@@ -175,3 +175,7 @@ Thumbs.db
 # committed.
 dev-docs/plans/local/
 
+# Local-only Claude Code guidance file -- never committed, same convention
+# as dev-docs/plans/local/ above.
+/CLAUDE.md
+
