@@ -276,3 +276,120 @@ class TestExportIncremental:
         conn.close()
 
         assert count == 1
+
+
+class TestRawResultsExport:
+    def _make_history_with_real_coefficients(self, base_dir):
+        # Use a real, small LFSR (GF(2), degree 3, [1,1,0]) so analyze_lfsr()
+        # genuinely runs end to end, not a fabricated config.
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        report = {
+            "configuration": {
+                "coefficients": [1, 1, 0],
+                "field_order": "2",
+                "degree": 3,
+            },
+            "results_summary": {
+                "field_order": "2",
+                "lfsr_degree": 3,
+                "max_period": 7,
+                "is_primitive": True,
+            },
+        }
+        save_version(
+            report,
+            identity_key,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=base_dir,
+        )
+        return identity_key
+
+    def test_raw_results_populated_when_flag_set(self, tmp_path):
+        history_dir = str(tmp_path / ".lfsr-versions")
+        identity_key = self._make_history_with_real_coefficients(history_dir)
+        db_path = str(tmp_path / "export.sqlite")
+
+        export_to_sqlite(db_path, history_dir, include_raw_results=True)
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT max_period FROM raw_results WHERE identity_label = ? "
+            "AND version_number = 1",
+            (identity_key["label"],),
+        ).fetchone()
+        conn.close()
+
+        assert row is not None
+        assert row[0] == 7  # GF(2) degree 3 primitive LFSR has max period 2^3-1=7
+
+    def test_raw_results_not_populated_when_flag_unset(self, tmp_path):
+        history_dir = str(tmp_path / ".lfsr-versions")
+        self._make_history_with_real_coefficients(history_dir)
+        db_path = str(tmp_path / "export.sqlite")
+
+        export_to_sqlite(db_path, history_dir, include_raw_results=False)
+
+        conn = sqlite3.connect(db_path)
+        count = conn.execute("SELECT COUNT(*) FROM raw_results").fetchone()[0]
+        conn.close()
+
+        assert count == 0
+
+    def test_backfill_raw_results_on_later_run_with_flag(self, tmp_path):
+        # First export WITHOUT raw results, then a later export WITH the
+        # flag must backfill raw_results for the already-exported version,
+        # per the design's independent last_raw_results_version_exported marker.
+        history_dir = str(tmp_path / ".lfsr-versions")
+        identity_key = self._make_history_with_real_coefficients(history_dir)
+        db_path = str(tmp_path / "export.sqlite")
+
+        export_to_sqlite(db_path, history_dir, include_raw_results=False)
+        export_to_sqlite(db_path, history_dir, include_raw_results=True)
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT max_period FROM raw_results WHERE identity_label = ? "
+            "AND version_number = 1",
+            (identity_key["label"],),
+        ).fetchone()
+        conn.close()
+
+        assert row is not None
+
+    def test_raw_results_failure_for_one_version_does_not_abort_export(
+        self, tmp_path, capsys
+    ):
+        history_dir = str(tmp_path / ".lfsr-versions")
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        # A configuration missing "coefficients" entirely -- re-analysis
+        # must fail cleanly for this version without crashing the export.
+        bad_report = {
+            "configuration": {"field_order": "2", "degree": 3},
+            "results_summary": {"max_period": 7},
+        }
+        save_version(
+            bad_report,
+            identity_key,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=history_dir,
+        )
+        db_path = str(tmp_path / "export.sqlite")
+
+        export_to_sqlite(
+            db_path, history_dir, include_raw_results=True
+        )  # must not raise
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.err
+        assert identity_key["label"] in captured.err
+
+        conn = sqlite3.connect(db_path)
+        version_count = conn.execute(
+            "SELECT COUNT(*) FROM versions WHERE identity_label = ?",
+            (identity_key["label"],),
+        ).fetchone()[0]
+        raw_count = conn.execute("SELECT COUNT(*) FROM raw_results").fetchone()[0]
+        conn.close()
+
+        assert version_count == 1  # the version row itself still exported
+        assert raw_count == 0  # but no raw_results row for the failed version

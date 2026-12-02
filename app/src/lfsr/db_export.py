@@ -14,9 +14,15 @@ this project's local-first architecture.
 """
 
 import sqlite3
+import sys
 from typing import Any, Dict, Optional
 
-from lfsr.versioning import list_annotations, list_identities, list_versions
+from lfsr.versioning import (
+    list_annotations,
+    list_identities,
+    list_versions,
+    load_version,
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS identities (
@@ -193,13 +199,82 @@ def _export_one_identity(
     for annotation in new_annotations:
         _insert_annotation_row(conn, identity_label, annotation)
 
+    last_raw_results_version_exported = state["last_raw_results_version_exported"]
+    if include_raw_results:
+        last_raw_results_version_exported = _export_raw_results(
+            conn,
+            identity_label,
+            version_history_dir,
+            highest_version_exported,
+            state["last_raw_results_version_exported"],
+        )
+
     update_export_state(
         conn,
         identity_label,
         last_version_exported=highest_version_exported,
-        last_raw_results_version_exported=state["last_raw_results_version_exported"],
+        last_raw_results_version_exported=last_raw_results_version_exported,
         last_annotation_count_exported=len(annotations),
     )
+
+
+def _export_raw_results(
+    conn: sqlite3.Connection,
+    identity_label: str,
+    version_history_dir: str,
+    highest_version_exported: int,
+    last_raw_results_version_exported,
+) -> int:
+    """
+    Backfill raw_results for every version from (last_raw_results_version_exported + 1)
+    through highest_version_exported, re-running analyze_lfsr() for each.
+    Returns the new high-water mark (the highest version number that was
+    successfully processed, whether or not a row was inserted -- a failed
+    version still counts as "processed" so it is not retried every run).
+    """
+    from lfsr.core import analyze_lfsr
+
+    start = (last_raw_results_version_exported or 0) + 1
+    new_high_water_mark = last_raw_results_version_exported or 0
+
+    for version_number in range(start, highest_version_exported + 1):
+        new_high_water_mark = version_number
+        try:
+            record = load_version(
+                identity_label, version_number, base_dir=version_history_dir
+            )
+            config = record.get("configuration", {})
+            coefficients = config["coefficients"]
+            field_order = int(config["field_order"])
+
+            (
+                _seq_dict,
+                _period_dict,
+                max_period,
+                periods_sum,
+                _C,
+                _CS,
+                _d,
+            ) = analyze_lfsr(coefficients, field_order)
+            cycle_count = len(_period_dict)
+
+            conn.execute(
+                """
+                INSERT INTO raw_results
+                    (identity_label, version_number, max_period, periods_sum, cycle_count)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(identity_label, version_number) DO NOTHING
+                """,
+                (identity_label, version_number, max_period, periods_sum, cycle_count),
+            )
+        except Exception as exc:
+            print(
+                f"WARNING: raw-results re-analysis failed for "
+                f"{identity_label} version {version_number}: {exc}",
+                file=sys.stderr,
+            )
+
+    return new_high_water_mark
 
 
 def _upsert_identity_row(
