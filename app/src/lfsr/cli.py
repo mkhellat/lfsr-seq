@@ -12,8 +12,9 @@ import argparse
 import datetime
 import json
 import os
+import subprocess
 import sys
-from typing import Optional, TextIO
+from typing import Dict, Optional, TextIO
 
 from lfsr import __version__
 from lfsr._sage_discovery import ensure_sage_importable
@@ -810,6 +811,28 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         help="Print a prior version's config, for re-running it (no analysis is run).",
     )
 
+    theoretical_group.add_argument(
+        "--annotate-version",
+        type=str,
+        nargs=2,
+        metavar=("VERSION", "TEXT"),
+        help="Attach a note to an existing version, by number (no analysis is run).",
+    )
+
+    theoretical_group.add_argument(
+        "--author",
+        type=str,
+        metavar="NAME",
+        help="Author name for --annotate/--annotate-version (default: git config user.name).",
+    )
+
+    theoretical_group.add_argument(
+        "--annotate",
+        type=str,
+        metavar="TEXT",
+        help="Attach a note to the version this run creates (requires tracking on).",
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -986,6 +1009,39 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
     return parsed_args
 
 
+def _resolve_author(args) -> str:
+    """
+    Resolve the author name for an annotation.
+
+    Resolution order: --author flag (if passed) > `git config
+    user.name` > hard error. Never silently falls back to the OS
+    username or a placeholder -- an unresolvable author is a user
+    error, not something to paper over.
+    """
+    if args.author:
+        return args.author
+
+    try:
+        result = subprocess.run(
+            ["git", "config", "user.name"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        name = result.stdout.strip()
+        if result.returncode == 0 and name:
+            return name
+    except OSError:
+        pass  # git itself not installed/on PATH
+
+    print(
+        "ERROR: No author identity found. Set 'git config user.name' or "
+        'pass --author "Name".',
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 def cli_main() -> None:
     """
     Command-line interface entry point.
@@ -1015,6 +1071,15 @@ def cli_main() -> None:
     """
     try:
         args = parse_args()
+
+        if args.annotate and not args.track_version:
+            print(
+                "ERROR: --annotate requires version tracking; remove --no-track-version",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        annotate_author = _resolve_author(args) if args.annotate else None
 
         input_file_name = args.input_file
         gf_order = args.gf_order
@@ -1208,6 +1273,8 @@ def cli_main() -> None:
                 or args.list_versions
                 or args.diff_versions
                 or args.rollback_version is not None
+                or args.annotate_version
+                or args.annotate
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1249,11 +1316,14 @@ def cli_main() -> None:
                     args.list_versions
                     or args.diff_versions
                     or args.rollback_version is not None
+                    or args.annotate_version
                 ):
                     from lfsr.versioning import (
+                        add_annotation,
                         compute_identity_key,
                         diff_versions,
                         get_version_config,
+                        list_annotations,
                         list_versions,
                         load_version,
                     )
@@ -1270,12 +1340,29 @@ def cli_main() -> None:
                                 file=output_file,
                             )
                         else:
+                            annotations = list_annotations(
+                                identity_key["label"], base_dir=args.version_history_dir
+                            )
+                            counts_by_version: Dict[int, int] = {}
+                            for a in annotations:
+                                counts_by_version[a["version"]] = (
+                                    counts_by_version.get(a["version"], 0) + 1
+                                )
                             for v in versions:
                                 meta = v["version_metadata"]
+                                version_number = meta["version_number"]
+                                suffix = ""
+                                count = counts_by_version.get(version_number, 0)
+                                if count:
+                                    plural = (
+                                        "annotation" if count == 1 else "annotations"
+                                    )
+                                    suffix = f" ({count} {plural})"
                                 print(
-                                    f"Version {meta['version_number']}: "
+                                    f"Version {version_number}: "
                                     f"algorithm={meta.get('algorithm')} "
-                                    f"period_only={meta.get('period_only')}",
+                                    f"period_only={meta.get('period_only')}"
+                                    f"{suffix}",
                                     file=output_file,
                                 )
 
@@ -1304,6 +1391,28 @@ def cli_main() -> None:
                             base_dir=args.version_history_dir,
                         )
                         print(get_version_config(record), file=output_file)
+
+                    if args.annotate_version:
+                        version_str, annotation_text = args.annotate_version
+                        try:
+                            version_num = int(version_str)
+                        except ValueError:
+                            print(
+                                "ERROR: --annotate-version requires an integer "
+                                f"version number, got '{version_str}'",
+                                file=sys.stderr,
+                            )
+                            sys.exit(1)
+                        author = _resolve_author(args)
+                        add_annotation(
+                            identity_key["label"],
+                            version_num,
+                            annotation_text,
+                            author,
+                            base_dir=args.version_history_dir,
+                        )
+                        if not args.quiet:
+                            print(f"Annotation added to version {version_num}.")
 
                     if not args.quiet:
                         print(f"Version lookup written to: {output_file_name}")
@@ -1449,7 +1558,11 @@ def cli_main() -> None:
                 # Version tracking
                 if args.track_version:
                     from lfsr.reproducibility import generate_reproducibility_report
-                    from lfsr.versioning import compute_identity_key, save_version
+                    from lfsr.versioning import (
+                        add_annotation,
+                        compute_identity_key,
+                        save_version,
+                    )
 
                     analysis_config_for_version = {
                         "coefficients": coefficients,
@@ -1472,6 +1585,16 @@ def cli_main() -> None:
                         version_metadata_extra,
                         base_dir=args.version_history_dir,
                     )
+                    if args.annotate:
+                        add_annotation(
+                            identity_key["label"],
+                            version_number,
+                            args.annotate,
+                            annotate_author,
+                            base_dir=args.version_history_dir,
+                        )
+                        if not args.quiet:
+                            print(f"Annotation added to version {version_number}.")
                     if not args.no_progress:
                         print(
                             f"Saved as version {version_number} ({identity_key['label']})",

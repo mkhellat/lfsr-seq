@@ -4,10 +4,12 @@ import os
 import pytest
 
 from lfsr.versioning import (
+    add_annotation,
     compute_identity_key,
     diff_versions,
     get_history_dir,
     get_version_config,
+    list_annotations,
     list_versions,
     load_version,
     save_version,
@@ -315,3 +317,102 @@ class TestGetVersionConfig:
         record = _record_with(metadata_overrides={"period_only": False})
         output = get_version_config(record, as_cli=True)
         assert "--period-only" not in output
+
+
+class TestAnnotations:
+    def _make_identity_with_versions(self, tmp_path, n_versions=2):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        report = {
+            "configuration": {"coefficients": [1, 1, 0], "field_order": "2"},
+            "results_summary": {"max_period": 7},
+        }
+        for _ in range(n_versions):
+            save_version(
+                report,
+                identity_key,
+                {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+                base_dir=base_dir,
+            )
+        return identity_key, base_dir
+
+    def test_add_annotation_then_list_returns_it(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(tmp_path)
+
+        add_annotation(
+            identity_key["label"], 1, "first note", "Jane Doe", base_dir=base_dir
+        )
+
+        annotations = list_annotations(identity_key["label"], base_dir=base_dir)
+        assert len(annotations) == 1
+        assert annotations[0]["version"] == 1
+        assert annotations[0]["author"] == "Jane Doe"
+        assert annotations[0]["text"] == "first note"
+        assert "timestamp" in annotations[0]
+
+    def test_list_annotations_empty_history_returns_empty_list(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        result = list_annotations("gf2_deg3_nonexistent", base_dir=base_dir)
+        assert result == []
+
+    def test_multiple_annotations_on_same_version_accumulate(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(tmp_path)
+
+        add_annotation(identity_key["label"], 1, "first", "Jane", base_dir=base_dir)
+        add_annotation(identity_key["label"], 1, "second", "Bob", base_dir=base_dir)
+
+        annotations = list_annotations(identity_key["label"], base_dir=base_dir)
+        assert len(annotations) == 2
+        assert [a["text"] for a in annotations] == ["first", "second"]
+
+    def test_annotations_on_different_versions_both_present(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=2
+        )
+
+        add_annotation(
+            identity_key["label"], 2, "note on v2", "Jane", base_dir=base_dir
+        )
+        add_annotation(
+            identity_key["label"], 1, "note on v1", "Jane", base_dir=base_dir
+        )
+
+        annotations = list_annotations(identity_key["label"], base_dir=base_dir)
+        assert len(annotations) == 2
+        assert [a["version"] for a in annotations] == [1, 2]  # sorted by version
+
+    def test_add_annotation_nonexistent_version_raises(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=1
+        )
+
+        with pytest.raises(FileNotFoundError):
+            add_annotation(identity_key["label"], 99, "note", "Jane", base_dir=base_dir)
+
+    def test_add_annotation_nonexistent_version_does_not_write_file(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(
+            tmp_path, n_versions=1
+        )
+        history_dir = os.path.join(base_dir, identity_key["label"])
+        annotations_path = os.path.join(history_dir, "annotations.json")
+
+        with pytest.raises(FileNotFoundError):
+            add_annotation(identity_key["label"], 99, "note", "Jane", base_dir=base_dir)
+
+        assert not os.path.exists(annotations_path)
+
+    def test_annotations_json_on_disk_shape_is_annotations_list(self, tmp_path):
+        identity_key, base_dir = self._make_identity_with_versions(tmp_path)
+
+        add_annotation(
+            identity_key["label"], 1, "first note", "Jane Doe", base_dir=base_dir
+        )
+
+        history_dir = os.path.join(base_dir, identity_key["label"])
+        annotations_path = os.path.join(history_dir, "annotations.json")
+        with open(annotations_path, encoding="utf-8") as f:
+            on_disk = json.load(f)
+
+        assert set(on_disk.keys()) == {"annotations"}
+        assert isinstance(on_disk["annotations"], list)
+        assert on_disk["annotations"][0]["text"] == "first note"

@@ -8,9 +8,11 @@ This module provides local, file-based version history tracking for
 LFSR analyses, built on top of lfsr.reproducibility's report format:
 identity-key derivation (grouping runs on the same LFSR), version
 record storage, diffing between versions, and rollback (re-emitting a
-prior version's exact config).
+prior version's exact config), and per-version annotations (free-form
+notes attached to a specific version number).
 """
 
+import datetime
 import hashlib
 import json
 import os
@@ -296,3 +298,82 @@ def get_version_config(record: Dict[str, Any], as_cli: bool = False) -> str:
         parts.append("--period-only")
 
     return " ".join(parts)
+
+
+def _annotations_path(history_dir: str) -> str:
+    return os.path.join(history_dir, "annotations.json")
+
+
+def add_annotation(
+    identity_label: str,
+    version_number: int,
+    text: str,
+    author: str,
+    base_dir: str = DEFAULT_HISTORY_DIR,
+) -> None:
+    """
+    Append one annotation to an identity's annotation log.
+
+    Args:
+        identity_label: The identity's human-readable label
+        version_number: Which version this annotation is about (must
+            already exist for this identity)
+        text: The annotation's free-form text
+        author: The annotation's author (resolved by the caller --
+            this function does not resolve git config or any fallback)
+        base_dir: Root directory holding all identities' history
+
+    Raises:
+        FileNotFoundError: if version_number doesn't exist for this
+            identity (validated via load_version() before appending)
+    """
+    # Validate the version exists before writing anything -- an
+    # annotation on a nonexistent version is a user error, not
+    # something to silently record.
+    load_version(identity_label, version_number, base_dir=base_dir)
+
+    history_dir = get_history_dir(identity_label, base_dir=base_dir)
+    annotations_path = _annotations_path(history_dir)
+
+    annotations: List[Dict[str, Any]] = []
+    if os.path.exists(annotations_path):
+        with open(annotations_path, encoding="utf-8") as f:
+            annotations = json.load(f)["annotations"]
+
+    annotations.append(
+        {
+            "version": version_number,
+            "author": author,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "text": text,
+        }
+    )
+
+    with open(annotations_path, "w", encoding="utf-8") as f:
+        json.dump({"annotations": annotations}, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def list_annotations(
+    identity_label: str, base_dir: str = DEFAULT_HISTORY_DIR
+) -> List[Dict[str, Any]]:
+    """
+    List all annotations for an identity, sorted by (version, timestamp).
+
+    Args:
+        identity_label: The identity's human-readable label
+        base_dir: Root directory holding all identities' history
+
+    Returns:
+        Empty list if this identity has no annotations.json yet.
+    """
+    history_dir = os.path.join(base_dir, identity_label)
+    annotations_path = _annotations_path(history_dir)
+    if not os.path.exists(annotations_path):
+        return []
+
+    with open(annotations_path, encoding="utf-8") as f:
+        annotations = json.load(f)["annotations"]
+
+    annotations.sort(key=lambda a: (a["version"], a["timestamp"]))
+    return annotations
