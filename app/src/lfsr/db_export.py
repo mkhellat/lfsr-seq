@@ -16,6 +16,8 @@ this project's local-first architecture.
 import sqlite3
 from typing import Any, Dict, Optional
 
+from lfsr.versioning import list_annotations, list_identities, list_versions
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS identities (
     label TEXT PRIMARY KEY,
@@ -125,5 +127,143 @@ def update_export_state(
             last_version_exported,
             last_raw_results_version_exported,
             last_annotation_count_exported,
+        ),
+    )
+
+
+def export_to_sqlite(
+    db_path: str, version_history_dir: str, include_raw_results: bool = False
+) -> None:
+    """
+    Incrementally export the local version-history directory to SQLite.
+
+    Each call only adds rows for data not already exported (tracked via
+    the _export_state bookkeeping table inside the database file
+    itself). Never deletes rows, even for an identity whose local
+    directory has since disappeared.
+
+    Args:
+        db_path: Path to the SQLite database file (created if absent)
+        version_history_dir: Root directory holding all identities'
+            version history (e.g. ".lfsr-versions")
+        include_raw_results: If True, also re-run analysis and export
+            raw results for newly-exported versions (see Task 4)
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        ensure_schema(conn)
+
+        for identity_label in list_identities(base_dir=version_history_dir):
+            _export_one_identity(
+                conn, identity_label, version_history_dir, include_raw_results
+            )
+
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _export_one_identity(
+    conn: sqlite3.Connection,
+    identity_label: str,
+    version_history_dir: str,
+    include_raw_results: bool,
+) -> None:
+    state = get_export_state(conn, identity_label)
+    versions = list_versions(identity_label, base_dir=version_history_dir)
+    annotations = list_annotations(identity_label, base_dir=version_history_dir)
+
+    new_versions = [
+        v
+        for v in versions
+        if v["version_metadata"]["version_number"] > state["last_version_exported"]
+    ]
+
+    if new_versions:
+        _upsert_identity_row(conn, identity_label, new_versions[0])
+
+    highest_version_exported = state["last_version_exported"]
+    for record in new_versions:
+        _insert_version_row(conn, identity_label, record)
+        highest_version_exported = max(
+            highest_version_exported, record["version_metadata"]["version_number"]
+        )
+
+    new_annotations = annotations[state["last_annotation_count_exported"] :]
+    for annotation in new_annotations:
+        _insert_annotation_row(conn, identity_label, annotation)
+
+    update_export_state(
+        conn,
+        identity_label,
+        last_version_exported=highest_version_exported,
+        last_raw_results_version_exported=state["last_raw_results_version_exported"],
+        last_annotation_count_exported=len(annotations),
+    )
+
+
+def _upsert_identity_row(
+    conn: sqlite3.Connection, identity_label: str, sample_record: Dict[str, Any]
+) -> None:
+    config = sample_record.get("configuration", {})
+    conn.execute(
+        """
+        INSERT INTO identities (label, hash, field_order, degree)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(label) DO NOTHING
+        """,
+        (
+            identity_label,
+            sample_record.get("version_metadata", {}).get("identity_key", ""),
+            str(config.get("field_order", "")),
+            config.get("degree", 0),
+        ),
+    )
+
+
+def _insert_version_row(
+    conn: sqlite3.Connection, identity_label: str, record: Dict[str, Any]
+) -> None:
+    meta = record["version_metadata"]
+    config = record.get("configuration", {})
+    results = record.get("results_summary", {})
+    conn.execute(
+        """
+        INSERT INTO versions (
+            identity_label, version_number, generated, algorithm, period_only,
+            config_field_order, config_degree, results_field_order,
+            results_lfsr_degree, results_max_period, results_is_primitive
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            identity_label,
+            meta["version_number"],
+            record.get("generated", ""),
+            meta.get("algorithm"),
+            int(bool(meta.get("period_only"))),
+            str(config.get("field_order", "")),
+            config.get("degree"),
+            str(results.get("field_order", "")),
+            results.get("lfsr_degree"),
+            results.get("max_period"),
+            int(bool(results.get("is_primitive"))),
+        ),
+    )
+
+
+def _insert_annotation_row(
+    conn: sqlite3.Connection, identity_label: str, annotation: Dict[str, Any]
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO annotations (identity_label, version_number, author, timestamp, text)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            identity_label,
+            annotation["version"],
+            annotation["author"],
+            annotation["timestamp"],
+            annotation["text"],
         ),
     )
