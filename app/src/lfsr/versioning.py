@@ -377,3 +377,28 @@ def list_annotations(
 
     annotations.sort(key=lambda a: (a["version"], a["timestamp"]))
     return annotations
+
+
+def list_identities(base_dir: str = DEFAULT_HISTORY_DIR) -> List[str]:
+    """
+    List all identity labels with existing version history.
+
+    Args:
+        base_dir: Root directory holding all identities' history
+
+    Returns:
+        List of identity_label strings (subdirectory names under
+        base_dir). Empty list if base_dir doesn't exist or has no
+        identity subdirectories yet. Does not validate that each
+        subdirectory contains well-formed version files -- callers
+        reading from a specific identity (load_version, list_versions,
+        list_annotations) surface that validation themselves.
+    """
+    if not os.path.isdir(base_dir):
+        return []
+
+    return [
+        entry
+        for entry in os.listdir(base_dir)
+        if os.path.isdir(os.path.join(base_dir, entry))
+    ]

@@ -10,6 +10,7 @@ from lfsr.versioning import (
     get_history_dir,
     get_version_config,
     list_annotations,
+    list_identities,
     list_versions,
     load_version,
     save_version,
@@ -416,3 +417,61 @@ class TestAnnotations:
         assert set(on_disk.keys()) == {"annotations"}
         assert isinstance(on_disk["annotations"], list)
         assert on_disk["annotations"][0]["text"] == "first note"
+
+
+class TestListIdentities:
+    def test_empty_when_base_dir_does_not_exist(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        assert list_identities(base_dir=base_dir) == []
+
+    def test_empty_when_base_dir_exists_but_has_no_subdirs(self, tmp_path):
+        base_dir = tmp_path / ".lfsr-versions"
+        base_dir.mkdir()
+        assert list_identities(base_dir=str(base_dir)) == []
+
+    def test_lists_identity_subdirectories(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        identity_key = compute_identity_key([1, 1, 0], 2)
+        report = {
+            "configuration": {"coefficients": [1, 1, 0], "field_order": "2"},
+            "results_summary": {"max_period": 7},
+        }
+        save_version(
+            report,
+            identity_key,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=base_dir,
+        )
+
+        identities = list_identities(base_dir=base_dir)
+        assert identities == [identity_key["label"]]
+
+    def test_lists_multiple_identities(self, tmp_path):
+        base_dir = str(tmp_path / ".lfsr-versions")
+        report = {
+            "configuration": {"field_order": "2"},
+            "results_summary": {"max_period": 7},
+        }
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1, 1], 2)
+        save_version(
+            report,
+            key_a,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=base_dir,
+        )
+        save_version(
+            report,
+            key_b,
+            {"algorithm": "floyd", "period_only": False, "cli_flags": []},
+            base_dir=base_dir,
+        )
+
+        identities = sorted(list_identities(base_dir=base_dir))
+        assert identities == sorted([key_a["label"], key_b["label"]])
+
+    def test_ignores_non_directory_entries(self, tmp_path):
+        base_dir = tmp_path / ".lfsr-versions"
+        base_dir.mkdir()
+        (base_dir / "stray_file.txt").write_text("not an identity")
+        assert list_identities(base_dir=str(base_dir)) == []
