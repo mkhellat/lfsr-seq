@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from lfsr.field import (
+    is_valid_gf_order,
     validate_coefficient,
     validate_coefficient_vector,
     validate_gf_order,
@@ -194,3 +195,32 @@ class TestValidateCoefficientVector:
         validate_coefficient_vector(vector1, 2, 1)
         validate_coefficient_vector(vector2, 2, 2)
         # Should not raise
+
+
+class TestIsValidGfOrder:
+    """Tests for the non-exiting is_valid_gf_order predicate."""
+
+    def test_prime_is_valid(self):
+        assert is_valid_gf_order(2) is True
+        assert is_valid_gf_order(7) is True
+
+    def test_prime_power_is_valid(self):
+        assert is_valid_gf_order(4) is True  # 2^2
+        assert is_valid_gf_order(8) is True  # 2^3
+        assert is_valid_gf_order(9) is True  # 3^2
+
+    def test_non_prime_non_power_is_invalid(self):
+        assert is_valid_gf_order(6) is False  # 2*3, not a prime power
+        assert is_valid_gf_order(10) is False  # 2*5, not a prime power
+
+    def test_below_minimum_is_invalid(self):
+        assert is_valid_gf_order(1) is False
+        assert is_valid_gf_order(0) is False
+        assert is_valid_gf_order(-5) is False
+
+    def test_never_raises_or_exits_on_invalid_input(self):
+        # Unlike validate_gf_order, this must NOT call sys.exit() or raise
+        # for any integer input -- it's a pure boolean predicate.
+        for n in (-100, 0, 1, 6, 10, 15, 100000):
+            result = is_valid_gf_order(n)
+            assert isinstance(result, bool)
