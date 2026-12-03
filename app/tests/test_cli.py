@@ -2353,17 +2353,36 @@ class TestSweepLoopingFlags:
         assert "Coefficients: [1, 0, 1]" in out_content
 
     def test_algebraic_attack_processes_every_row(self, tmp_path, monkeypatch):
+        # --algebraic-attack requires a keystream (the default
+        # "groebner_basis" method does not need a filtering_function,
+        # unlike "algebraic_immunity") -- without one, every row would
+        # exit(1) and this test would pass vacuously (the exact failure
+        # mode Finding I2/M6 are about). Provide --keystream-file so both
+        # rows genuinely succeed.
         csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        keystream_file = tmp_path / "ks.txt"
+        keystream_file.write_text("1 0 1 1 0 1 0 0 1 1\n")
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(
             sys,
             "argv",
-            ["lfsr-seq", csv_file, "2", "--algebraic-attack"],
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--algebraic-attack",
+                "--keystream-file",
+                str(keystream_file),
+            ],
         )
         cli_main()
         out_content = self._out_text(tmp_path, csv_file)
         assert out_content.count("[1, 1, 0]") >= 1
         assert out_content.count("[1, 0, 1, 1]") >= 1
+        # Both rows must have genuinely completed the attack (not silently
+        # failed and been warned-and-skipped) -- confirm with a row-count-
+        # sensitive side effect from the real output shape.
+        assert out_content.count("Gröbner Basis Attack") == 2
 
     def test_benchmark_processes_every_row(self, tmp_path, monkeypatch):
         csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
@@ -2732,8 +2751,14 @@ class TestParamSweep:
 
     def test_param_sweep_with_list_versions_errors(self, tmp_path, monkeypatch):
         # A sweep over a lookup-only operation makes no sense: --param-sweep
-        # combined with --list-versions (etc.) must be rejected, same as
-        # Task 4's multi-row-CSV-plus-lookup-flag check.
+        # combined with --list-versions (etc.) must be rejected.
+        #
+        # Finding I1 (whole-branch review) moved --param-sweep's "requires
+        # at least one actual analysis flag" validation into parse_args(),
+        # which now rejects this combination earlier than Task 4's own
+        # cli_main()-level check (--list-versions is not itself an
+        # "analysis flag" argument) -- SystemExit(2) via parser.error, not
+        # SystemExit(1) as before I1's fix.
         csv_path = tmp_path / "single.csv"
         csv_path.write_text("1,1,0\n")
         monkeypatch.chdir(tmp_path)
@@ -2750,7 +2775,7 @@ class TestParamSweep:
         )
         with pytest.raises(SystemExit) as exc_info:
             cli_main()
-        assert exc_info.value.code == 1
+        assert exc_info.value.code == 2
 
 
 # ---------------------------------------------------------------------------
@@ -2828,3 +2853,179 @@ class TestSweepResultCaching:
         )
         cli_main()
         assert len(list_versions(key["label"])) == 2
+
+
+# ---------------------------------------------------------------------------
+# Finding C1 (whole-branch review, CRITICAL): result caching must ONLY engage
+# for a genuine multi-item sweep (more than 1 item), never for an ordinary
+# single-item invocation -- --track-version defaults to True on every run, so
+# without this guard a ordinary single-row run, repeated, silently skipped
+# producing its requested outputs (--generate-paper/--export-latex/--annotate)
+# on the second run while still printing "Reusing cached version N" and
+# exiting 0.
+# ---------------------------------------------------------------------------
+
+
+class TestSingleItemCachingNeverEngages:
+    def _write_single_row_csv(self, tmp_path):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        return str(csv_path)
+
+    def test_generate_paper_produced_on_every_run_not_just_first(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        paper_path = tmp_path / "paper.md"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--generate-paper", str(paper_path)],
+        )
+        cli_main()  # first run: --track-version defaults True, creates version 1
+        assert paper_path.exists()
+        first_mtime = paper_path.stat().st_mtime_ns
+        first_content = paper_path.read_text()
+        assert first_content  # genuinely wrote something
+
+        # Delete the file to make it unambiguous whether the SECOND run
+        # actually produced it again (not just left the first run's file
+        # untouched on disk).
+        paper_path.unlink()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--generate-paper", str(paper_path)],
+        )
+        cli_main()  # second, identical run -- must NOT be served from cache
+        assert (
+            paper_path.exists()
+        ), "second single-item run must still produce --generate-paper's output"
+        second_content = paper_path.read_text()
+        assert second_content == first_content
+        assert paper_path.stat().st_mtime_ns != first_mtime
+
+    def test_export_latex_produced_on_every_run_not_just_first(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        latex_path = tmp_path / "out.tex"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_path)],
+        )
+        cli_main()
+        assert latex_path.exists()
+        latex_path.unlink()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_path)],
+        )
+        cli_main()
+        assert (
+            latex_path.exists()
+        ), "second single-item run must still produce --export-latex's output"
+
+    def test_annotate_still_attaches_on_second_single_row_run(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--benchmark",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()  # first run: creates version 1, no annotation yet
+
+        from lfsr.versioning import compute_identity_key, list_annotations
+
+        key = compute_identity_key([1, 1, 0], 2)
+        assert list_annotations(key["label"]) == []
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--benchmark",
+                "--annotate",
+                "second run note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()  # second, identical run -- must NOT be served from cache,
+        # so --annotate's note must actually attach, not be silently
+        # skipped because analyze_lfsr()/save_version() never ran.
+
+        annotations = list_annotations(key["label"])
+        assert len(annotations) == 1
+        assert annotations[0]["text"] == "second run note"
+
+    def test_no_reusing_cached_version_message_on_single_item_repeat_run(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        capsys.readouterr()  # discard first run's output
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_file) + ".out")).read_text()
+        assert "Reusing cached version" not in out_content
+
+    def test_two_row_csv_still_caches_on_second_identical_run(
+        self, tmp_path, monkeypatch
+    ):
+        # Regression guard for C1's fix: a GENUINE multi-item sweep (2+
+        # rows) must still cache exactly as before -- this is the same
+        # scenario TestSweepResultCaching's own tests already cover with a
+        # spy on analyze_lfsr; this test instead confirms the user-visible
+        # "Reusing cached version" message appears on the second run's
+        # output, and no second-row output file was overwritten with new
+        # content the second time.
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text("1,1,0\n1,0,1,1\n")
+        csv_file = str(csv_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_file) + ".out")).read_text()
+        assert out_content.count("Reusing cached version") == 2

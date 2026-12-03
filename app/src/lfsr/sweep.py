@@ -72,7 +72,22 @@ def gf_order_sweep_values(start: int, end: int) -> List[int]:
     Returns:
         Ascending list of valid field orders (primes/prime powers) in
         range. Empty list if none are valid.
+
+    Raises:
+        ValueError: If the RAW range size (end - start + 1, before any
+            primality filtering) exceeds MAX_CSV_ROWS. Checked first,
+            before iterating/filtering, so a pathological input like
+            "gf_order:2:10000000000" fails fast instead of hanging on
+            primality checks for billions of candidate values.
     """
+    raw_range_size = end - start + 1
+    if raw_range_size > MAX_CSV_ROWS:
+        raise ValueError(
+            f"--param-sweep range [{start}, {end}] has {raw_range_size} "
+            f"values, exceeding the maximum of {MAX_CSV_ROWS} -- refusing "
+            "to scan it for valid field orders"
+        )
+
     return [n for n in range(start, end + 1) if is_valid_gf_order(n)]
 
 

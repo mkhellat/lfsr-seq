@@ -1053,8 +1053,81 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
     ):
         parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
 
+    # --param-sweep's spec format/NAME validation is pure argument-level
+    # validation (no dependency on the CSV being read yet) -- moved here
+    # (Finding M3) from its previous home inside cli_main()'s
+    # theoretical_group branch body, where it ran only AFTER the input CSV
+    # had already been read.
+    if parsed_args.param_sweep:
+        from lfsr.sweep import SUPPORTED_SWEEP_PARAMS, parse_param_sweep_spec
+
+        try:
+            _param_sweep_name, _, _ = parse_param_sweep_spec(parsed_args.param_sweep)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        if _param_sweep_name not in SUPPORTED_SWEEP_PARAMS:
+            parser.error(
+                f"--param-sweep does not support '{_param_sweep_name}'; "
+                f"supported: {sorted(SUPPORTED_SWEEP_PARAMS)}"
+            )
+
     if parsed_args.export_db_raw_results and not parsed_args.export_db:
         parser.error("--export-db-raw-results requires --export-db")
+
+    # --param-sweep re-runs the active theoretical-analysis flags once per
+    # swept value; it has no defined meaning combined with any OTHER mode
+    # (advanced-structure/tmto/algebraic attacks, NIST tests, cipher
+    # analysis, correlation attacks, ML features, visualizations, or
+    # --export-db) -- several of those branches would otherwise either
+    # silently ignore --param-sweep or crash on `int(args.gf_order)` being
+    # None (--param-sweep makes the GF_ORDER positional optional). Flag
+    # names/dest attributes below were read directly from this file's own
+    # add_argument calls, not guessed.
+    if parsed_args.param_sweep:
+        _param_sweep_conflicts = [
+            ("--export-db", parsed_args.export_db),
+            ("--advanced-structure", parsed_args.advanced_structure),
+            ("--tmto-attack", parsed_args.tmto_attack),
+            ("--algebraic-attack", parsed_args.algebraic_attack),
+            ("--nist-test", parsed_args.nist_test),
+            ("--cipher", parsed_args.cipher),
+            ("--correlation-attack", parsed_args.correlation_attack),
+            ("--predict-period", parsed_args.predict_period),
+            ("--detect-patterns", parsed_args.detect_patterns),
+            ("--detect-anomalies", parsed_args.detect_anomalies),
+            ("--train-model", parsed_args.train_model),
+            ("--evaluate-model", parsed_args.evaluate_model),
+            ("--plot-period-distribution", parsed_args.plot_period_distribution),
+            ("--plot-state-transitions", parsed_args.plot_state_transitions),
+            ("--plot-period-statistics", parsed_args.plot_period_statistics),
+            ("--plot-3d-state-space", parsed_args.plot_3d_state_space),
+            ("--visualize-attack", parsed_args.visualize_attack),
+        ]
+        for flag_name, flag_value in _param_sweep_conflicts:
+            if flag_value:
+                parser.error(
+                    "--param-sweep can only be combined with "
+                    "theoretical-analysis flags (--benchmark, "
+                    "--export-latex, --generate-paper, --compare-known, "
+                    "--reproducibility-report, --track-version, "
+                    f"--annotate); it cannot be combined with {flag_name}"
+                )
+
+        _param_sweep_analysis_flags = (
+            parsed_args.export_latex
+            or parsed_args.generate_paper
+            or parsed_args.compare_known
+            or parsed_args.benchmark
+            or parsed_args.reproducibility_report
+            or parsed_args.annotate
+        )
+        if not _param_sweep_analysis_flags:
+            parser.error(
+                "--param-sweep requires at least one analysis flag "
+                "(--benchmark, --export-latex, --generate-paper, "
+                "--compare-known, --reproducibility-report, --annotate)"
+            )
 
     return parsed_args
 
@@ -1225,6 +1298,7 @@ def cli_main() -> None:
                     print(f"ERROR: {exc}", file=sys.stderr)
                     sys.exit(1)
 
+                _sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
@@ -1249,7 +1323,7 @@ def cli_main() -> None:
                         )
 
                     if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -1259,6 +1333,14 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if stream cipher analysis mode
             elif args.cipher:
                 from lfsr.cli_ciphers import perform_cipher_analysis_cli
@@ -1303,6 +1385,7 @@ def cli_main() -> None:
                     print(f"ERROR: {exc}", file=sys.stderr)
                     sys.exit(1)
 
+                _sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
@@ -1322,7 +1405,7 @@ def cli_main() -> None:
                         )
 
                     if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -1332,6 +1415,14 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if algebraic attack mode
             elif args.algebraic_attack:
                 from lfsr.cli_algebraic import perform_algebraic_attack_cli
@@ -1372,6 +1463,7 @@ def cli_main() -> None:
 
                     keystream = load_keystream_from_file(args.keystream_file)
 
+                _sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
@@ -1392,7 +1484,7 @@ def cli_main() -> None:
                         )
 
                     if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -1402,6 +1494,14 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if theoretical analysis features requested
             elif (
                 args.export_latex
@@ -1606,6 +1706,38 @@ def cli_main() -> None:
 
                     return
 
+                # Fixed-output-path flags that write to ONE path given once
+                # on the command line, regardless of which sweep item is
+                # currently running -- Finding I4. Visualization flags have
+                # the same issue but are explicitly out of scope for this
+                # fix wave (already acknowledged/accepted in an earlier
+                # task's review); only these 4 are handled here.
+                _fixed_output_path_flags = (
+                    ("export_latex", "--export-latex"),
+                    ("generate_paper", "--generate-paper"),
+                    ("reproducibility_report", "--reproducibility-report"),
+                    ("train_model", "--train-model"),
+                )
+                _warned_fixed_output_path_flags: set = set()
+
+                def _warn_fixed_output_path_collision_once(args):
+                    # Only called when is_sweep is True (a genuine
+                    # multi-item sweep). Warns once per flag, the first
+                    # time it's seen, not once per item.
+                    for attr, flag_name in _fixed_output_path_flags:
+                        if getattr(args, attr, None) and flag_name not in (
+                            _warned_fixed_output_path_flags
+                        ):
+                            _warned_fixed_output_path_flags.add(flag_name)
+                            print(
+                                f"WARNING: {flag_name} writes to a single "
+                                "fixed path; in a multi-item sweep, each "
+                                "item's output overwrites the previous one. "
+                                "Only the last item's result will be "
+                                "preserved.",
+                                file=sys.stderr,
+                            )
+
                 def _find_cached_version(
                     coefficients, gf_order_value, algorithm, period_only, base_dir
                 ):
@@ -1632,19 +1764,50 @@ def cli_main() -> None:
                             return record
                     return None
 
-                def _run_one_analysis(coefficients, item_index, gf_order_value):
+                def _run_one_analysis(
+                    coefficients,
+                    item_index,
+                    gf_order_value,
+                    is_sweep,
+                    section_title=None,
+                ):
                     # Shared single-item analysis body, used both by the
                     # normal per-row sweep loop (one coefficients row per
                     # item, fixed gf_order_value) and by --param-sweep (one
                     # fixed coefficients row, one swept gf_order_value per
                     # item).
+                    #
+                    # is_sweep is True only when the CALLING loop has
+                    # determined this is a genuine multi-item sweep
+                    # (len(coeffs_list) > 1 or len(sweep_values) > 1), False
+                    # for the single-item (ordinary, non-sweep) case. It
+                    # gates every behavior that only makes sense once there
+                    # is more than one item to distinguish: the per-item
+                    # section header (Finding I3), result caching (Finding
+                    # C1 -- caching must NEVER engage for a single-item
+                    # invocation regardless of --track-version, since it
+                    # would otherwise silently skip producing this run's
+                    # requested outputs), and the fixed-output-path
+                    # collision warning (Finding I4).
+                    #
+                    # section_title is the caller-built label for this
+                    # item's numbered section header -- "COEFFS SERIES N"
+                    # for the CSV-row sweep, "GF_ORDER SWEEP N (value=X)"
+                    # for --param-sweep -- only used when is_sweep is True.
+                    if is_sweep:
+                        from lfsr.formatter import section as _section
+
+                        _section(section_title, str(coefficients), output_file)
+
+                        _warn_fixed_output_path_collision_once(args)
+
                     validate_coefficient_vector(
                         [str(c) for c in coefficients],
                         gf_order_value,
                         item_index,
                     )
 
-                    if args.track_version:
+                    if args.track_version and is_sweep:
                         cached_record = _find_cached_version(
                             coefficients,
                             gf_order_value,
@@ -1874,31 +2037,31 @@ def cli_main() -> None:
                             )
 
                 if args.param_sweep:
-                    from lfsr.sweep import (
-                        SUPPORTED_SWEEP_PARAMS,
-                        gf_order_sweep_values,
-                        parse_param_sweep_spec,
+                    from lfsr.sweep import gf_order_sweep_values, parse_param_sweep_spec
+
+                    # Spec format and NAME are already validated in
+                    # parse_args() (Finding M3 -- moved there since it's
+                    # pure argument-level validation, not dependent on the
+                    # CSV having been read); this cannot raise here.
+                    sweep_name, sweep_start, sweep_end = parse_param_sweep_spec(
+                        args.param_sweep
                     )
 
                     try:
-                        sweep_name, sweep_start, sweep_end = parse_param_sweep_spec(
-                            args.param_sweep
-                        )
+                        sweep_values = gf_order_sweep_values(sweep_start, sweep_end)
                     except ValueError as exc:
-                        parser_error_param_sweep = str(exc)
-                        print(f"ERROR: {parser_error_param_sweep}", file=sys.stderr)
-                        sys.exit(2)
+                        # Raw range too large to even scan (M1) -- fails
+                        # fast before any primality filtering is attempted.
+                        print(f"ERROR: {exc}", file=sys.stderr)
+                        sys.exit(1)
 
-                    if sweep_name not in SUPPORTED_SWEEP_PARAMS:
+                    if not sweep_values:
                         print(
-                            f"ERROR: --param-sweep does not support "
-                            f"'{sweep_name}'; supported: "
-                            f"{sorted(SUPPORTED_SWEEP_PARAMS)}",
+                            f"ERROR: no valid field orders in range "
+                            f"[{sweep_start}, {sweep_end}]",
                             file=sys.stderr,
                         )
-                        sys.exit(2)
-
-                    sweep_values = gf_order_sweep_values(sweep_start, sweep_end)
+                        sys.exit(1)
 
                     try:
                         check_sweep_size(len(sweep_values))
@@ -1906,15 +2069,28 @@ def cli_main() -> None:
                         print(f"ERROR: {exc}", file=sys.stderr)
                         sys.exit(1)
 
+                    param_sweep_is_sweep = len(sweep_values) > 1
+                    param_sweep_results = []
                     for item_index, gf_order_value in enumerate(sweep_values, start=1):
 
                         def _run_one(
                             gf_order_value=gf_order_value, item_index=item_index
                         ):
-                            _run_one_analysis(coefficients, item_index, gf_order_value)
+                            _run_one_analysis(
+                                coefficients,
+                                item_index,
+                                gf_order_value,
+                                param_sweep_is_sweep,
+                                section_title=(
+                                    f"GF_ORDER SWEEP {item_index} "
+                                    f"(value={gf_order_value})"
+                                ),
+                            )
 
-                        if len(sweep_values) > 1:
-                            run_sweep_item(item_index, _run_one)
+                        if param_sweep_is_sweep:
+                            param_sweep_results.append(
+                                run_sweep_item(item_index, _run_one)
+                            )
                         else:
                             # A single-item "sweep" is really just a normal,
                             # non-sweep invocation -- a usage error (missing
@@ -1925,6 +2101,18 @@ def cli_main() -> None:
                             # genuine multi-item sweep to continue across.
                             _run_one()
 
+                    if (
+                        param_sweep_is_sweep
+                        and param_sweep_results
+                        and not any(param_sweep_results)
+                    ):
+                        print(
+                            f"ERROR: all {len(param_sweep_results)} sweep "
+                            "items failed; see warnings above",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+
                     return
 
                 try:
@@ -1933,13 +2121,23 @@ def cli_main() -> None:
                     print(f"ERROR: {exc}", file=sys.stderr)
                     sys.exit(1)
 
+                theoretical_is_sweep = len(coeffs_list) > 1
+                theoretical_sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
-                        _run_one_analysis(coefficients, item_index, gf_order_int)
+                        _run_one_analysis(
+                            coefficients,
+                            item_index,
+                            gf_order_int,
+                            theoretical_is_sweep,
+                            section_title=f"COEFFS SERIES {item_index}",
+                        )
 
-                    if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                    if theoretical_is_sweep:
+                        theoretical_sweep_results.append(
+                            run_sweep_item(item_index, _run_one)
+                        )
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -1949,6 +2147,18 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if (
+                    theoretical_is_sweep
+                    and theoretical_sweep_results
+                    and not any(theoretical_sweep_results)
+                ):
+                    print(
+                        f"ERROR: all {len(theoretical_sweep_results)} sweep "
+                        "items failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if ML features requested
             elif (
                 args.predict_period
@@ -1991,6 +2201,7 @@ def cli_main() -> None:
                     print(f"ERROR: {exc}", file=sys.stderr)
                     sys.exit(1)
 
+                _sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
@@ -2182,7 +2393,7 @@ def cli_main() -> None:
                             )
 
                     if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -2192,6 +2403,14 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if visualization features requested
             elif (
                 args.plot_period_distribution
@@ -2253,6 +2472,7 @@ def cli_main() -> None:
                     title="LFSR Analysis Visualization",
                 )
 
+                _sweep_results = []
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
@@ -2358,7 +2578,7 @@ def cli_main() -> None:
                             )
 
                     if len(coeffs_list) > 1:
-                        run_sweep_item(item_index, _run_one)
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
                     else:
                         # A single-item "sweep" is really just a normal,
                         # non-sweep invocation -- a usage error (missing
@@ -2368,6 +2588,14 @@ def cli_main() -> None:
                         # warn-and-skip only makes sense once there's a
                         # genuine multi-item sweep to continue across.
                         _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if correlation attack mode
             elif args.correlation_attack:
                 from lfsr.cli_correlation import perform_correlation_attack_cli
