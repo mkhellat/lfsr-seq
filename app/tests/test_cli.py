@@ -528,13 +528,6 @@ class TestCliMain:
     def test_cli_main_algebraic_attack_without_keystream_exits(
         self, monkeypatch, tmp_path, capsys
     ):
-        """--algebraic-attack now runs every CSV row through
-        lfsr.sweep.run_sweep_item (Task 3, loop-over-every-row fix), so a
-        downstream SystemExit(1) (perform_algebraic_attack_cli's own
-        "Keystream required" check) is caught and reported as a
-        sweep-item warning rather than propagating out of cli_main --
-        including for a single-row CSV, which is just a 1-item sweep.
-        """
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         self._run(
@@ -543,14 +536,11 @@ class TestCliMain:
             [str(csv_file), "2", "--algebraic-attack"],
         )
 
-        cli_main()  # no longer raises -- the failure is warned-and-skipped
-        captured = capsys.readouterr()
-        assert "Keystream required" in captured.err
-        assert "WARNING: sweep item 1 failed" in captured.err
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
 
-    def test_cli_main_algebraic_attack_with_keystream_file(
-        self, monkeypatch, tmp_path, capsys
-    ):
+    def test_cli_main_algebraic_attack_with_keystream_file(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         keystream_file = tmp_path / "ks.txt"
@@ -570,14 +560,10 @@ class TestCliMain:
         )
 
         # algebraic_immunity method requires a filtering_function which the
-        # CLI never supplies. Per the Task 3 loop-over-every-row fix, this
-        # downstream SystemExit(1) is now caught by run_sweep_item and
-        # reported as a warning (clean skip, not a crash) rather than
-        # propagating out of cli_main.
-        cli_main()
-        captured = capsys.readouterr()
-        assert "Filtering function required" in captured.err
-        assert "WARNING: sweep item 1 failed" in captured.err
+        # CLI never supplies -- expect a clean SystemExit(1), not a crash.
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
 
     def test_cli_main_ml_predict_period_without_model_warns(
         self, monkeypatch, tmp_path
@@ -697,12 +683,6 @@ class TestCliMain:
     def test_cli_main_evaluate_model_without_model_file_exits(
         self, monkeypatch, tmp_path, capsys
     ):
-        """--evaluate-model is one of the 5 ML flags now routed through
-        lfsr.sweep.run_sweep_item per-row (Task 3). The CLI's own
-        sys.exit(1) for a missing --ml-model-file fires inside that
-        per-item closure, so it's now caught and warned-and-skipped
-        rather than propagating out of cli_main, even for this
-        single-row CSV (a 1-item sweep)."""
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         self._run(
@@ -711,10 +691,11 @@ class TestCliMain:
             [str(csv_file), "2", "--evaluate-model"],
         )
 
-        cli_main()  # no longer raises -- the failure is warned-and-skipped
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
         captured = capsys.readouterr()
         assert "requires --ml-model-file" in captured.err
-        assert "WARNING: sweep item 1 failed" in captured.err
 
     def test_cli_main_train_model_dispatches(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"
@@ -2465,6 +2446,78 @@ class TestSweepLoopingFlags:
         out_content = self._out_text(tmp_path, csv_path)
         captured = capsys.readouterr()
         assert out_content.count("Performance Benchmarking") == 2  # rows 1 and 3 ran
+        assert "WARNING: sweep item 2 failed" in captured.err
+
+    def test_single_row_bad_coefficient_still_hard_fails(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Regression guard for a reviewed-and-fixed bug: run_sweep_item
+        # wraps every item unconditionally, including a 1-item "sweep",
+        # so a plain single-row CSV with a bad coefficient used to be
+        # silently warned-and-skipped into a 0 exit status instead of
+        # hard-failing -- indistinguishable from success for a genuine
+        # usage error. A single-row CSV is not a sweep; it must behave
+        # exactly as it did before this feature existed: the original
+        # SystemExit(1) from validate_coefficient_vector propagates out
+        # of cli_main, not merely a stderr warning.
+        csv_path = tmp_path / "single_bad.csv"
+        csv_path.write_text("5,1,0\n")  # out of range for GF(2)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        # Must NOT be the warn-and-continue message -- that's multi-item-only.
+        assert "WARNING: sweep item" not in captured.err
+
+    def test_single_row_sweep_capable_flag_still_errors_without_required_flag(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Same regression class as above, but exercised via a downstream
+        # CLI function's own sys.exit (not validate_coefficient_vector),
+        # confirming the N==1 bypass isn't specific to one kind of
+        # SystemExit source. --algebraic-attack without --keystream-file
+        # is perform_algebraic_attack_cli's own usage-error exit.
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text(SIMPLE_CSV)  # single valid row
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_file), "2", "--algebraic-attack"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "Keystream required" in captured.err
+        assert "WARNING: sweep item" not in captured.err
+
+    def test_multi_row_sweep_still_warns_and_skips_bad_row_not_hard_fail(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Confirms the N==1 fix above did not regress the genuine
+        # multi-row (N>1) sweep behavior this task exists to add: one bad
+        # row among several real sweep items must still warn-and-skip and
+        # let the rest of the sweep continue, not abort the whole run.
+        csv_path = tmp_path / "multi_mixed.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n1,0,1,1\n1,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        cli_main()  # must NOT raise -- 3 of 4 rows are valid sweep items
+        out_content = self._out_text(tmp_path, csv_path)
+        captured = capsys.readouterr()
+        # rows 1, 3, 4 ran; row 2 (out-of-range coefficient) was skipped
+        assert out_content.count("Performance Benchmarking") == 3
         assert "WARNING: sweep item 2 failed" in captured.err
 
     def test_core_analysis_path_unchanged_still_aborts_on_bad_row(

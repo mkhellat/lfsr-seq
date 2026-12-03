@@ -1230,7 +1230,17 @@ def cli_main() -> None:
                             output_file=output_file,
                         )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if stream cipher analysis mode
             elif args.cipher:
                 from lfsr.cli_ciphers import perform_cipher_analysis_cli
@@ -1293,7 +1303,17 @@ def cli_main() -> None:
                             output_file=output_file,
                         )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if algebraic attack mode
             elif args.algebraic_attack:
                 from lfsr.cli_algebraic import perform_algebraic_attack_cli
@@ -1353,7 +1373,17 @@ def cli_main() -> None:
                             output_file=output_file,
                         )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if theoretical analysis features requested
             elif (
                 args.export_latex
@@ -1740,7 +1770,17 @@ def cli_main() -> None:
                                     file=output_file,
                                 )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if ML features requested
             elif (
                 args.predict_period
@@ -1973,7 +2013,17 @@ def cli_main() -> None:
                                 file=output_file,
                             )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if visualization features requested
             elif (
                 args.plot_period_distribution
@@ -2139,7 +2189,17 @@ def cli_main() -> None:
                                 file=output_file,
                             )
 
-                    run_sweep_item(item_index, _run_one)
+                    if len(coeffs_list) > 1:
+                        run_sweep_item(item_index, _run_one)
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
             # Check if correlation attack mode
             elif args.correlation_attack:
                 from lfsr.cli_correlation import perform_correlation_attack_cli
