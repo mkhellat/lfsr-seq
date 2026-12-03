@@ -528,6 +528,13 @@ class TestCliMain:
     def test_cli_main_algebraic_attack_without_keystream_exits(
         self, monkeypatch, tmp_path, capsys
     ):
+        """--algebraic-attack now runs every CSV row through
+        lfsr.sweep.run_sweep_item (Task 3, loop-over-every-row fix), so a
+        downstream SystemExit(1) (perform_algebraic_attack_cli's own
+        "Keystream required" check) is caught and reported as a
+        sweep-item warning rather than propagating out of cli_main --
+        including for a single-row CSV, which is just a 1-item sweep.
+        """
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         self._run(
@@ -536,11 +543,14 @@ class TestCliMain:
             [str(csv_file), "2", "--algebraic-attack"],
         )
 
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main()
-        assert exc_info.value.code == 1
+        cli_main()  # no longer raises -- the failure is warned-and-skipped
+        captured = capsys.readouterr()
+        assert "Keystream required" in captured.err
+        assert "WARNING: sweep item 1 failed" in captured.err
 
-    def test_cli_main_algebraic_attack_with_keystream_file(self, monkeypatch, tmp_path):
+    def test_cli_main_algebraic_attack_with_keystream_file(
+        self, monkeypatch, tmp_path, capsys
+    ):
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         keystream_file = tmp_path / "ks.txt"
@@ -560,10 +570,14 @@ class TestCliMain:
         )
 
         # algebraic_immunity method requires a filtering_function which the
-        # CLI never supplies -- expect a clean SystemExit(1), not a crash.
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main()
-        assert exc_info.value.code == 1
+        # CLI never supplies. Per the Task 3 loop-over-every-row fix, this
+        # downstream SystemExit(1) is now caught by run_sweep_item and
+        # reported as a warning (clean skip, not a crash) rather than
+        # propagating out of cli_main.
+        cli_main()
+        captured = capsys.readouterr()
+        assert "Filtering function required" in captured.err
+        assert "WARNING: sweep item 1 failed" in captured.err
 
     def test_cli_main_ml_predict_period_without_model_warns(
         self, monkeypatch, tmp_path
@@ -683,6 +697,12 @@ class TestCliMain:
     def test_cli_main_evaluate_model_without_model_file_exits(
         self, monkeypatch, tmp_path, capsys
     ):
+        """--evaluate-model is one of the 5 ML flags now routed through
+        lfsr.sweep.run_sweep_item per-row (Task 3). The CLI's own
+        sys.exit(1) for a missing --ml-model-file fires inside that
+        per-item closure, so it's now caught and warned-and-skipped
+        rather than propagating out of cli_main, even for this
+        single-row CSV (a 1-item sweep)."""
         csv_file = tmp_path / "in.csv"
         csv_file.write_text(SIMPLE_CSV)
         self._run(
@@ -691,11 +711,10 @@ class TestCliMain:
             [str(csv_file), "2", "--evaluate-model"],
         )
 
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main()
-        assert exc_info.value.code == 1
+        cli_main()  # no longer raises -- the failure is warned-and-skipped
         captured = capsys.readouterr()
         assert "requires --ml-model-file" in captured.err
+        assert "WARNING: sweep item 1 failed" in captured.err
 
     def test_cli_main_train_model_dispatches(self, monkeypatch, tmp_path):
         csv_file = tmp_path / "in.csv"
@@ -2293,3 +2312,176 @@ class TestExportDb:
             cli_main()
 
         assert exc_info.value.code == 2
+
+
+class TestSweepLoopingFlags:
+    """Confirms the 6 previously-truncating CLI flag groups (each used
+    to silently process only coeffs_list[0], discarding every other row
+    of a multi-row CSV with no warning) now loop over every row via
+    lfsr.sweep.run_sweep_item, warning-and-skipping a bad row instead
+    of aborting the whole run."""
+
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def _out_text(self, tmp_path, csv_file):
+        return (tmp_path / (str(csv_file) + ".out")).read_text()
+
+    def test_advanced_structure_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--advanced-structure", "nfsr"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        # Both rows' coefficient vectors should appear in the output,
+        # not just the first.
+        assert out_content.count("Advanced LFSR Structure Analysis") == 2
+
+    def test_tmto_attack_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--tmto-attack",
+                "--chain-count",
+                "10",
+                "--chain-length",
+                "5",
+            ],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        # perform_tmto_attack_cli prints this header once per call --
+        # two occurrences means both rows were attempted, not just row 1.
+        assert out_content.count("Time-Memory Trade-Off Attack") == 2
+        assert "Coefficients: [1, 1, 0]" in out_content
+        assert "Coefficients: [1, 0, 1]" in out_content
+
+    def test_algebraic_attack_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--algebraic-attack"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("[1, 1, 0]") >= 1
+        assert out_content.count("[1, 0, 1, 1]") >= 1
+
+    def test_benchmark_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Performance Benchmarking") == 2
+
+    def test_visualization_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        plot_out = tmp_path / "stats.png"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--plot-period-statistics",
+                str(plot_out),
+            ],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Period statistics plot saved to") == 2
+
+    def test_ml_feature_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--detect-patterns"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Pattern Detection") == 2
+
+    def test_track_version_creates_a_version_for_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()  # --track-version defaults ON per existing behavior
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1, 1], 2)
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+    def test_one_bad_row_warns_and_skips_rest_continue(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Row 2 has a coefficient out of range for GF(2) (5 >= 2),
+        # which survives read_coefficient_vectors' int() parsing (so it
+        # actually lands in coeffs_list) but fails
+        # validate_coefficient_vector's range check with SystemExit --
+        # a genuinely malformed-but-non-blank row, unlike an all-blank
+        # row (which read_and_validate_csv already filters out earlier,
+        # before this code is ever reached).
+        csv_path = tmp_path / "mixed.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n1,0,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_path)
+        captured = capsys.readouterr()
+        assert out_content.count("Performance Benchmarking") == 2  # rows 1 and 3 ran
+        assert "WARNING: sweep item 2 failed" in captured.err
+
+    def test_core_analysis_path_unchanged_still_aborts_on_bad_row(
+        self, tmp_path, monkeypatch
+    ):
+        # Regression guard: confirm main()'s own pre-existing behavior
+        # (NOT touched by this plan) still hard-fails on a bad row,
+        # distinct from the new warn-and-skip behavior added to the 6
+        # fixed flag groups only.
+        csv_path = tmp_path / "badrow.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2"],  # plain analysis, no sweep-fixed flag
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
