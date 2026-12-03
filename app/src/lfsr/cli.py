@@ -1606,6 +1606,32 @@ def cli_main() -> None:
 
                     return
 
+                def _find_cached_version(
+                    coefficients, gf_order_value, algorithm, period_only, base_dir
+                ):
+                    # Narrower match than versioning.py's own
+                    # _DIFFABLE_METADATA_FIELDS (which also includes
+                    # cli_flags) -- cli_flags differs on every invocation
+                    # (sys.argv), so matching on it would make caching
+                    # never hit.
+                    from lfsr.versioning import compute_identity_key, list_versions
+
+                    identity_key = compute_identity_key(coefficients, gf_order_value)
+                    for record in list_versions(
+                        identity_key["label"], base_dir=base_dir
+                    ):
+                        config = record.get("configuration", {})
+                        metadata = record.get("version_metadata", {})
+                        if (
+                            config.get("coefficients") == coefficients
+                            and str(config.get("field_order")) == str(gf_order_value)
+                            and config.get("degree") == len(coefficients)
+                            and metadata.get("algorithm") == algorithm
+                            and bool(metadata.get("period_only")) == bool(period_only)
+                        ):
+                            return record
+                    return None
+
                 def _run_one_analysis(coefficients, item_index, gf_order_value):
                     # Shared single-item analysis body, used both by the
                     # normal per-row sweep loop (one coefficients row per
@@ -1617,6 +1643,26 @@ def cli_main() -> None:
                         gf_order_value,
                         item_index,
                     )
+
+                    if args.track_version:
+                        cached_record = _find_cached_version(
+                            coefficients,
+                            gf_order_value,
+                            args.algorithm,
+                            args.period_only,
+                            args.version_history_dir,
+                        )
+                        if cached_record is not None:
+                            if not args.no_progress:
+                                version_number = cached_record.get(
+                                    "version_metadata", {}
+                                ).get("version_number")
+                                print(
+                                    f"Reusing cached version {version_number} "
+                                    "(unchanged configuration; analysis skipped)",
+                                    file=output_file,
+                                )
+                            return
 
                     # Perform analysis to get results
                     (

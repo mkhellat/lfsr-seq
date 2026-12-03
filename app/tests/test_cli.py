@@ -14,6 +14,7 @@ right functions and produces sane output/exit codes.
 import json
 import sqlite3
 import sys
+import unittest.mock
 
 import pytest
 
@@ -2750,3 +2751,80 @@ class TestParamSweep:
         with pytest.raises(SystemExit) as exc_info:
             cli_main()
         assert exc_info.value.code == 1
+
+
+# ---------------------------------------------------------------------------
+# Result caching for --track-version (reuse existing version records instead
+# of re-running analyze_lfsr() when the configuration is unchanged)
+# ---------------------------------------------------------------------------
+
+
+class TestSweepResultCaching:
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def test_second_identical_sweep_run_reuses_cached_result(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()  # first run: both items analyzed and saved as version 1
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1, 1], 2)
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+        # Second, identical run: spy on analyze_lfsr to confirm it's
+        # NOT called again for either already-tracked, unchanged item.
+        with unittest.mock.patch(
+            "lfsr.core.analyze_lfsr",
+            wraps=__import__("lfsr.core", fromlist=["analyze_lfsr"]).analyze_lfsr,
+        ) as spy:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["lfsr-seq", csv_file, "2", "--benchmark"],
+            )
+            cli_main()
+            assert spy.call_count == 0
+
+        # No new version rows created for either identity (still 1 each).
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+    def test_changed_algorithm_is_not_cached(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark", "--algorithm", "floyd"],
+        )
+        cli_main()
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key = compute_identity_key([1, 1, 0], 2)
+        assert len(list_versions(key["label"])) == 1
+
+        # Different algorithm -> different "meaningful config" -> must
+        # NOT be served from cache, must create a 2nd version.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark", "--algorithm", "brent"],
+        )
+        cli_main()
+        assert len(list_versions(key["label"])) == 2
