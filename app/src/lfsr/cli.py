@@ -365,12 +365,14 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
 
     parser.add_argument(
         "input_file",
+        nargs="?",
         metavar="INPUT_FILE",
         help="CSV file containing LFSR coefficient vectors (one per line)",
     )
 
     parser.add_argument(
         "gf_order",
+        nargs="?",
         metavar="GF_ORDER",
         help="Galois field order (must be a prime or prime power, e.g., 2, 3, 4, 5, 7, 8)",
     )
@@ -833,6 +835,25 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         help="Attach a note to the version this run creates (requires tracking on).",
     )
 
+    theoretical_group.add_argument(
+        "--export-db",
+        type=str,
+        metavar="PATH",
+        help=(
+            "Incrementally export the whole version-history directory to a "
+            "local SQLite file (does not require INPUT_FILE/GF_ORDER)."
+        ),
+    )
+
+    theoretical_group.add_argument(
+        "--export-db-raw-results",
+        action="store_true",
+        help=(
+            "With --export-db, also re-run analysis and export raw results "
+            "for newly-exported versions."
+        ),
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -1006,6 +1027,17 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
     if parsed_args.verbose and parsed_args.quiet:
         parser.error("Cannot specify both --verbose and --quiet")
 
+    # input_file/gf_order are positional everywhere else in this CLI, but
+    # --export-db operates on the whole version-history directory, not one
+    # LFSR identity, so it alone does not need them.
+    if not parsed_args.export_db and (
+        parsed_args.input_file is None or parsed_args.gf_order is None
+    ):
+        parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
+
+    if parsed_args.export_db_raw_results and not parsed_args.export_db:
+        parser.error("--export-db-raw-results requires --export-db")
+
     return parsed_args
 
 
@@ -1071,6 +1103,18 @@ def cli_main() -> None:
     """
     try:
         args = parse_args()
+
+        if args.export_db:
+            from lfsr.db_export import export_to_sqlite
+
+            export_to_sqlite(
+                args.export_db,
+                args.version_history_dir,
+                include_raw_results=args.export_db_raw_results,
+            )
+            if not args.quiet:
+                print(f"Exported version history to: {args.export_db}")
+            return
 
         if args.annotate and not args.track_version:
             print(

@@ -12,6 +12,7 @@ right functions and produces sane output/exit codes.
 """
 
 import json
+import sqlite3
 import sys
 
 import pytest
@@ -2155,3 +2156,140 @@ class TestCliMainVersioning:
         # no orphaned/unconfirmed version record is left on disk.
         version_dir = tmp_path / ".lfsr-versions"
         assert not version_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# --export-db / --export-db-raw-results
+# ---------------------------------------------------------------------------
+
+
+class TestExportDb:
+    def test_export_db_without_positional_args_succeeds(self, tmp_path, monkeypatch):
+        # --export-db must work with NO input_file/gf_order given at all.
+        monkeypatch.chdir(tmp_path)
+        db_path = str(tmp_path / "export.sqlite")
+
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", "--export-db", db_path])
+        cli_main()  # must not raise, must not require positional args
+
+        conn = sqlite3.connect(db_path)
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        conn.close()
+        assert "identities" in tables
+
+    def test_export_db_exports_real_tracked_history(self, tmp_path, monkeypatch):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys, "argv", ["lfsr-seq", str(csv_file), "2", "--benchmark"]
+        )
+        cli_main()  # creates version 1 in .lfsr-versions/
+
+        db_path = str(tmp_path / "export.sqlite")
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", "--export-db", db_path])
+        cli_main()
+
+        conn = sqlite3.connect(db_path)
+        version_count = conn.execute("SELECT COUNT(*) FROM versions").fetchone()[0]
+        conn.close()
+        assert version_count == 1
+
+    def test_export_db_raw_results_flag_populates_raw_results_table(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+
+        monkeypatch.setattr(
+            sys, "argv", ["lfsr-seq", str(csv_file), "2", "--benchmark"]
+        )
+        cli_main()
+
+        db_path = str(tmp_path / "export.sqlite")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", "--export-db", db_path, "--export-db-raw-results"],
+        )
+        cli_main()
+
+        conn = sqlite3.connect(db_path)
+        raw_count = conn.execute("SELECT COUNT(*) FROM raw_results").fetchone()[0]
+        conn.close()
+        assert raw_count == 1
+
+    def test_export_db_version_history_dir_override_respected(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = tmp_path / "test.csv"
+        csv_file.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        custom_dir = str(tmp_path / "custom-history")
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_file),
+                "2",
+                "--benchmark",
+                "--version-history-dir",
+                custom_dir,
+            ],
+        )
+        cli_main()
+
+        db_path = str(tmp_path / "export.sqlite")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                "--export-db",
+                db_path,
+                "--version-history-dir",
+                custom_dir,
+            ],
+        )
+        cli_main()
+
+        conn = sqlite3.connect(db_path)
+        version_count = conn.execute("SELECT COUNT(*) FROM versions").fetchone()[0]
+        conn.close()
+        assert version_count == 1
+
+    def test_plain_analysis_still_requires_positional_args(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Confirm --export-db's special-casing did NOT make the positional
+        # args optional for every other invocation -- this is the regression
+        # this task must not introduce.
+        monkeypatch.setattr(
+            sys, "argv", ["lfsr-seq"]
+        )  # no positional args, no --export-db
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 2  # argparse's own usage-error exit code
+
+    def test_export_db_raw_results_without_export_db_is_rejected(self, monkeypatch):
+        # Regression test for the whole-branch review's Finding 5:
+        # --export-db-raw-results alone (no --export-db) used to fall
+        # through to the generic "required: INPUT_FILE, GF_ORDER" error,
+        # which doesn't explain the real problem.
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", "--export-db-raw-results"])
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+
+        assert exc_info.value.code == 2
