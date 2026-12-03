@@ -1433,6 +1433,20 @@ def cli_main() -> None:
                 coefficients = coeffs_list[0]
                 gf_order_int = int(args.gf_order)
 
+                if len(coeffs_list) > 1 and (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                    or args.annotate_version
+                ):
+                    print(
+                        "ERROR: --list-versions/--diff-versions/--rollback-version/"
+                        "--annotate-version operate on a single identity; provide a "
+                        "CSV with exactly one coefficient vector.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
                 # Lookup-only versioning operations: these only need the
                 # identity key, not a full analysis run -- short-circuit
                 # here, before analyze_lfsr() (expensive, SageMath-dependent)

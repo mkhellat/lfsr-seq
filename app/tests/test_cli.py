@@ -2538,3 +2538,85 @@ class TestSweepLoopingFlags:
         with pytest.raises(SystemExit) as exc_info:
             cli_main()
         assert exc_info.value.code == 1
+
+
+class TestSweepValidationErrors:
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def test_list_versions_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--list-versions"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_diff_versions_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--diff-versions", "1", "2"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_rollback_version_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--rollback-version", "1"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_annotate_version_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--annotate-version", "1", "a note"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_single_row_csv_still_works_for_lookup_flags(self, tmp_path, monkeypatch):
+        # Regression guard: the new error must NOT fire for the normal,
+        # single-row case these flags already support.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2", "--list-versions"],
+        )
+        cli_main()  # must not raise
