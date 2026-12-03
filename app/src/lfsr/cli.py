@@ -854,6 +854,17 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         ),
     )
 
+    theoretical_group.add_argument(
+        "--param-sweep",
+        type=str,
+        metavar="NAME:START:END",
+        help=(
+            "Re-run the active analysis once per valid value of NAME "
+            "across [START, END] inclusive. Only 'gf_order' is "
+            "supported in this version."
+        ),
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -1029,9 +1040,16 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
 
     # input_file/gf_order are positional everywhere else in this CLI, but
     # --export-db operates on the whole version-history directory, not one
-    # LFSR identity, so it alone does not need them.
-    if not parsed_args.export_db and (
-        parsed_args.input_file is None or parsed_args.gf_order is None
+    # LFSR identity, so it alone does not need them. --param-sweep also
+    # does not need the GF_ORDER positional specifically -- it supplies
+    # the swept values itself -- but it still needs INPUT_FILE.
+    if not parsed_args.export_db and parsed_args.input_file is None:
+        parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
+
+    if (
+        not parsed_args.export_db
+        and not parsed_args.param_sweep
+        and parsed_args.gf_order is None
     ):
         parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
 
@@ -1396,6 +1414,7 @@ def cli_main() -> None:
                 or args.rollback_version is not None
                 or args.annotate_version
                 or args.annotate
+                or args.param_sweep
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1431,7 +1450,11 @@ def cli_main() -> None:
                 # sub-case below) / first item of the sweep loop (the
                 # analysis sub-case further down)
                 coefficients = coeffs_list[0]
-                gf_order_int = int(args.gf_order)
+                # --param-sweep supplies its own field-order values and
+                # does not require the GF_ORDER positional, so args.gf_order
+                # may legitimately be None here -- only compute gf_order_int
+                # eagerly when we are NOT doing a param sweep.
+                gf_order_int = int(args.gf_order) if not args.param_sweep else None
 
                 if len(coeffs_list) > 1 and (
                     args.list_versions
@@ -1443,6 +1466,31 @@ def cli_main() -> None:
                         "ERROR: --list-versions/--diff-versions/--rollback-version/"
                         "--annotate-version operate on a single identity; provide a "
                         "CSV with exactly one coefficient vector.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                if args.param_sweep and len(coeffs_list) > 1:
+                    print(
+                        "ERROR: --param-sweep cannot be combined with a "
+                        "multi-row CSV; provide a CSV with exactly one "
+                        "coefficient vector.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                if args.param_sweep and (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                    or args.annotate_version
+                ):
+                    print(
+                        "ERROR: --param-sweep cannot be combined with "
+                        "--list-versions/--diff-versions/--rollback-version/"
+                        "--annotate-version; these operate on an exact, "
+                        "already-recorded identity, not a range of swept "
+                        "values.",
                         file=sys.stderr,
                     )
                     sys.exit(1)
@@ -1558,6 +1606,281 @@ def cli_main() -> None:
 
                     return
 
+                def _run_one_analysis(coefficients, item_index, gf_order_value):
+                    # Shared single-item analysis body, used both by the
+                    # normal per-row sweep loop (one coefficients row per
+                    # item, fixed gf_order_value) and by --param-sweep (one
+                    # fixed coefficients row, one swept gf_order_value per
+                    # item).
+                    validate_coefficient_vector(
+                        [str(c) for c in coefficients],
+                        gf_order_value,
+                        item_index,
+                    )
+
+                    # Perform analysis to get results
+                    (
+                        seq_dict,
+                        period_dict,
+                        max_period,
+                        periods_sum,
+                        C,
+                        CS,
+                        d,
+                    ) = analyze_lfsr(coefficients, gf_order_value)
+                    from lfsr.polynomial import (
+                        characteristic_polynomial,
+                        polynomial_order,
+                    )
+
+                    char_poly = characteristic_polynomial(CS, gf_order_value)
+                    char_poly_order = polynomial_order(char_poly, d, gf_order_value)
+
+                    # Prepare analysis results dictionary
+                    from lfsr.polynomial import is_primitive_polynomial
+
+                    is_primitive = is_primitive_polynomial(char_poly, gf_order_value)
+                    theoretical_max = gf_order_value ** len(coefficients) - 1
+
+                    analysis_results = {
+                        "field_order": gf_order_value,
+                        "lfsr_degree": len(coefficients),
+                        "coefficients": coefficients,
+                        "max_period": max_period,
+                        "theoretical_max_period": theoretical_max,
+                        "is_primitive": is_primitive,
+                        "polynomial": {
+                            "polynomial": char_poly,
+                            "order": int(char_poly_order)
+                            if char_poly_order != oo
+                            else None,
+                            "is_primitive": is_primitive,
+                            "is_irreducible": char_poly.is_irreducible(),
+                            "field_order": gf_order_value,
+                        },
+                        "period_distribution": {
+                            "period_dict": period_dict,
+                            "field_order": gf_order_value,
+                            "lfsr_degree": len(coefficients),
+                            "is_primitive": is_primitive,
+                            "theoretical_max_period": theoretical_max,
+                        },
+                    }
+
+                    # LaTeX export
+                    if args.export_latex:
+                        export_to_latex_file(
+                            analysis_results,
+                            args.export_latex,
+                            include_preamble=True,
+                        )
+                        print(
+                            f"LaTeX export saved to {args.export_latex}",
+                            file=output_file,
+                        )
+
+                    # Paper generation
+                    if args.generate_paper:
+                        paper = generate_complete_paper(analysis_results)
+                        with open(args.generate_paper, "w", encoding="utf-8") as f:
+                            f.write(paper)
+                        print(
+                            f"Research paper saved to {args.generate_paper}",
+                            file=output_file,
+                        )
+
+                    # Compare with known results
+                    if args.compare_known:
+                        db = get_database()
+                        comparison = db.compare_with_known(
+                            coefficients,
+                            gf_order_value,
+                            len(coefficients),
+                            int(char_poly_order) if char_poly_order != oo else None,
+                            is_primitive,
+                        )
+                        print("=" * 70, file=output_file)
+                        print("Comparison with Known Results", file=output_file)
+                        print("=" * 70, file=output_file)
+                        print(
+                            f"Found in database: {comparison['found_in_database']}",
+                            file=output_file,
+                        )
+                        if comparison["found_in_database"]:
+                            print(
+                                f"Known order: {comparison['known_order']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Known primitive: {comparison['known_is_primitive']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Order match: {comparison['order_match']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Primitive match: {comparison['primitive_match']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Overall match: {comparison['matches']}",
+                                file=output_file,
+                            )
+                        else:
+                            print(
+                                "No matching results found in database",
+                                file=output_file,
+                            )
+                        print("=" * 70, file=output_file)
+
+                    # Benchmarking
+                    if args.benchmark:
+                        print("=" * 70, file=output_file)
+                        print("Performance Benchmarking", file=output_file)
+                        print("=" * 70, file=output_file)
+                        benchmark_results = compare_methods(
+                            coefficients, gf_order_value, max_period
+                        )
+                        for method, result in benchmark_results.items():
+                            print(f"\nMethod: {method}", file=output_file)
+                            print(
+                                f"  Execution time: {result.execution_time:.6f} seconds",
+                                file=output_file,
+                            )
+                            print(
+                                f"  Result: {result.result_value}",
+                                file=output_file,
+                            )
+                            if result.result_correct is not None:
+                                print(
+                                    f"  Correct: {result.result_correct}",
+                                    file=output_file,
+                                )
+                        print("=" * 70, file=output_file)
+
+                    # Reproducibility report
+                    if args.reproducibility_report:
+                        analysis_config = {
+                            "coefficients": coefficients,
+                            "field_order": gf_order_value,
+                            "degree": len(coefficients),
+                        }
+                        save_reproducibility_report(
+                            analysis_results,
+                            analysis_config,
+                            args.reproducibility_report,
+                        )
+                        print(
+                            f"Reproducibility report saved to {args.reproducibility_report}",
+                            file=output_file,
+                        )
+
+                    # Version tracking
+                    if args.track_version:
+                        from lfsr.reproducibility import (
+                            generate_reproducibility_report,
+                        )
+                        from lfsr.versioning import (
+                            add_annotation,
+                            compute_identity_key,
+                            save_version,
+                        )
+
+                        analysis_config_for_version = {
+                            "coefficients": coefficients,
+                            "field_order": gf_order_value,
+                            "degree": len(coefficients),
+                        }
+                        report_json = generate_reproducibility_report(
+                            analysis_results, analysis_config_for_version
+                        )
+                        report_dict = json.loads(report_json)
+                        identity_key = compute_identity_key(
+                            coefficients, gf_order_value
+                        )
+                        version_metadata_extra = {
+                            "algorithm": args.algorithm,
+                            "period_only": args.period_only,
+                            "cli_flags": sys.argv[1:],
+                        }
+                        version_number = save_version(
+                            report_dict,
+                            identity_key,
+                            version_metadata_extra,
+                            base_dir=args.version_history_dir,
+                        )
+                        if args.annotate:
+                            add_annotation(
+                                identity_key["label"],
+                                version_number,
+                                args.annotate,
+                                annotate_author,
+                                base_dir=args.version_history_dir,
+                            )
+                            if not args.quiet:
+                                print(f"Annotation added to version {version_number}.")
+                        if not args.no_progress:
+                            print(
+                                f"Saved as version {version_number} "
+                                f"({identity_key['label']})",
+                                file=output_file,
+                            )
+
+                if args.param_sweep:
+                    from lfsr.sweep import (
+                        SUPPORTED_SWEEP_PARAMS,
+                        gf_order_sweep_values,
+                        parse_param_sweep_spec,
+                    )
+
+                    try:
+                        sweep_name, sweep_start, sweep_end = parse_param_sweep_spec(
+                            args.param_sweep
+                        )
+                    except ValueError as exc:
+                        parser_error_param_sweep = str(exc)
+                        print(f"ERROR: {parser_error_param_sweep}", file=sys.stderr)
+                        sys.exit(2)
+
+                    if sweep_name not in SUPPORTED_SWEEP_PARAMS:
+                        print(
+                            f"ERROR: --param-sweep does not support "
+                            f"'{sweep_name}'; supported: "
+                            f"{sorted(SUPPORTED_SWEEP_PARAMS)}",
+                            file=sys.stderr,
+                        )
+                        sys.exit(2)
+
+                    sweep_values = gf_order_sweep_values(sweep_start, sweep_end)
+
+                    try:
+                        check_sweep_size(len(sweep_values))
+                    except ValueError as exc:
+                        print(f"ERROR: {exc}", file=sys.stderr)
+                        sys.exit(1)
+
+                    for item_index, gf_order_value in enumerate(sweep_values, start=1):
+
+                        def _run_one(
+                            gf_order_value=gf_order_value, item_index=item_index
+                        ):
+                            _run_one_analysis(coefficients, item_index, gf_order_value)
+
+                        if len(sweep_values) > 1:
+                            run_sweep_item(item_index, _run_one)
+                        else:
+                            # A single-item "sweep" is really just a normal,
+                            # non-sweep invocation -- a usage error (missing
+                            # flag, bad coefficient, etc.) must still hard-fail
+                            # with its original exception/exit code, not be
+                            # silently warned-and-skipped into a 0 exit status.
+                            # warn-and-skip only makes sense once there's a
+                            # genuine multi-item sweep to continue across.
+                            _run_one()
+
+                    return
+
                 try:
                     check_sweep_size(len(coeffs_list))
                 except ValueError as exc:
@@ -1567,222 +1890,7 @@ def cli_main() -> None:
                 for item_index, coefficients in enumerate(coeffs_list, start=1):
 
                     def _run_one(coefficients=coefficients, item_index=item_index):
-                        validate_coefficient_vector(
-                            [str(c) for c in coefficients],
-                            gf_order_int,
-                            item_index,
-                        )
-
-                        # Perform analysis to get results
-                        (
-                            seq_dict,
-                            period_dict,
-                            max_period,
-                            periods_sum,
-                            C,
-                            CS,
-                            d,
-                        ) = analyze_lfsr(coefficients, gf_order_int)
-                        from lfsr.polynomial import (
-                            characteristic_polynomial,
-                            polynomial_order,
-                        )
-
-                        char_poly = characteristic_polynomial(CS, gf_order_int)
-                        char_poly_order = polynomial_order(char_poly, d, gf_order_int)
-
-                        # Prepare analysis results dictionary
-                        from lfsr.polynomial import is_primitive_polynomial
-
-                        is_primitive = is_primitive_polynomial(char_poly, gf_order_int)
-                        theoretical_max = gf_order_int ** len(coefficients) - 1
-
-                        analysis_results = {
-                            "field_order": args.gf_order,
-                            "lfsr_degree": len(coefficients),
-                            "coefficients": coefficients,
-                            "max_period": max_period,
-                            "theoretical_max_period": theoretical_max,
-                            "is_primitive": is_primitive,
-                            "polynomial": {
-                                "polynomial": char_poly,
-                                "order": int(char_poly_order)
-                                if char_poly_order != oo
-                                else None,
-                                "is_primitive": is_primitive,
-                                "is_irreducible": char_poly.is_irreducible(),
-                                "field_order": args.gf_order,
-                            },
-                            "period_distribution": {
-                                "period_dict": period_dict,
-                                "field_order": args.gf_order,
-                                "lfsr_degree": len(coefficients),
-                                "is_primitive": is_primitive,
-                                "theoretical_max_period": theoretical_max,
-                            },
-                        }
-
-                        # LaTeX export
-                        if args.export_latex:
-                            export_to_latex_file(
-                                analysis_results,
-                                args.export_latex,
-                                include_preamble=True,
-                            )
-                            print(
-                                f"LaTeX export saved to {args.export_latex}",
-                                file=output_file,
-                            )
-
-                        # Paper generation
-                        if args.generate_paper:
-                            paper = generate_complete_paper(analysis_results)
-                            with open(args.generate_paper, "w", encoding="utf-8") as f:
-                                f.write(paper)
-                            print(
-                                f"Research paper saved to {args.generate_paper}",
-                                file=output_file,
-                            )
-
-                        # Compare with known results
-                        if args.compare_known:
-                            db = get_database()
-                            comparison = db.compare_with_known(
-                                coefficients,
-                                args.gf_order,
-                                len(coefficients),
-                                int(char_poly_order) if char_poly_order != oo else None,
-                                is_primitive,
-                            )
-                            print("=" * 70, file=output_file)
-                            print("Comparison with Known Results", file=output_file)
-                            print("=" * 70, file=output_file)
-                            print(
-                                f"Found in database: {comparison['found_in_database']}",
-                                file=output_file,
-                            )
-                            if comparison["found_in_database"]:
-                                print(
-                                    f"Known order: {comparison['known_order']}",
-                                    file=output_file,
-                                )
-                                print(
-                                    f"Known primitive: {comparison['known_is_primitive']}",
-                                    file=output_file,
-                                )
-                                print(
-                                    f"Order match: {comparison['order_match']}",
-                                    file=output_file,
-                                )
-                                print(
-                                    f"Primitive match: {comparison['primitive_match']}",
-                                    file=output_file,
-                                )
-                                print(
-                                    f"Overall match: {comparison['matches']}",
-                                    file=output_file,
-                                )
-                            else:
-                                print(
-                                    "No matching results found in database",
-                                    file=output_file,
-                                )
-                            print("=" * 70, file=output_file)
-
-                        # Benchmarking
-                        if args.benchmark:
-                            print("=" * 70, file=output_file)
-                            print("Performance Benchmarking", file=output_file)
-                            print("=" * 70, file=output_file)
-                            benchmark_results = compare_methods(
-                                coefficients, args.gf_order, max_period
-                            )
-                            for method, result in benchmark_results.items():
-                                print(f"\nMethod: {method}", file=output_file)
-                                print(
-                                    f"  Execution time: {result.execution_time:.6f} seconds",
-                                    file=output_file,
-                                )
-                                print(
-                                    f"  Result: {result.result_value}",
-                                    file=output_file,
-                                )
-                                if result.result_correct is not None:
-                                    print(
-                                        f"  Correct: {result.result_correct}",
-                                        file=output_file,
-                                    )
-                            print("=" * 70, file=output_file)
-
-                        # Reproducibility report
-                        if args.reproducibility_report:
-                            analysis_config = {
-                                "coefficients": coefficients,
-                                "field_order": args.gf_order,
-                                "degree": len(coefficients),
-                            }
-                            save_reproducibility_report(
-                                analysis_results,
-                                analysis_config,
-                                args.reproducibility_report,
-                            )
-                            print(
-                                f"Reproducibility report saved to {args.reproducibility_report}",
-                                file=output_file,
-                            )
-
-                        # Version tracking
-                        if args.track_version:
-                            from lfsr.reproducibility import (
-                                generate_reproducibility_report,
-                            )
-                            from lfsr.versioning import (
-                                add_annotation,
-                                compute_identity_key,
-                                save_version,
-                            )
-
-                            analysis_config_for_version = {
-                                "coefficients": coefficients,
-                                "field_order": args.gf_order,
-                                "degree": len(coefficients),
-                            }
-                            report_json = generate_reproducibility_report(
-                                analysis_results, analysis_config_for_version
-                            )
-                            report_dict = json.loads(report_json)
-                            identity_key = compute_identity_key(
-                                coefficients, gf_order_int
-                            )
-                            version_metadata_extra = {
-                                "algorithm": args.algorithm,
-                                "period_only": args.period_only,
-                                "cli_flags": sys.argv[1:],
-                            }
-                            version_number = save_version(
-                                report_dict,
-                                identity_key,
-                                version_metadata_extra,
-                                base_dir=args.version_history_dir,
-                            )
-                            if args.annotate:
-                                add_annotation(
-                                    identity_key["label"],
-                                    version_number,
-                                    args.annotate,
-                                    annotate_author,
-                                    base_dir=args.version_history_dir,
-                                )
-                                if not args.quiet:
-                                    print(
-                                        f"Annotation added to version {version_number}."
-                                    )
-                            if not args.no_progress:
-                                print(
-                                    f"Saved as version {version_number} "
-                                    f"({identity_key['label']})",
-                                    file=output_file,
-                                )
+                        _run_one_analysis(coefficients, item_index, gf_order_int)
 
                     if len(coeffs_list) > 1:
                         run_sweep_item(item_index, _run_one)

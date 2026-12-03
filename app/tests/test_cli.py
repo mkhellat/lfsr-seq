@@ -2620,3 +2620,133 @@ class TestSweepValidationErrors:
             ["lfsr-seq", str(csv_path), "2", "--list-versions"],
         )
         cli_main()  # must not raise
+
+
+class TestParamSweep:
+    def test_param_sweep_without_gf_order_positional_succeeds(
+        self, tmp_path, monkeypatch
+    ):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:9"],
+        )
+        cli_main()  # must not raise, must not require GF_ORDER positional
+        # --benchmark's output is written to OUTPUT_FILE (INPUT_FILE.out
+        # here, since no -o was given), not stdout -- see
+        # TestSweepLoopingFlags's identical convention for the per-row
+        # sweep loop's own --benchmark test.
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        # 2,3,4,5,7,8,9 are valid field orders in [2,9] -> 7 runs
+        assert out_content.count("Performance Benchmarking") == 7
+
+    def test_param_sweep_unrecognized_name_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                "--param-sweep",
+                "algorithm:1:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2  # argparse-level error
+
+    def test_param_sweep_malformed_spec_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                "--param-sweep",
+                "gf_order:notanumber:9",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_multi_row_csv_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text("1,1,0\n1,0,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:9"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+
+    def test_param_sweep_exceeding_cap_errors(self, tmp_path, monkeypatch, capsys):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                # [2, 100000] yields only 9617 valid field orders -- under
+                # MAX_CSV_ROWS (10000) -- so the range is widened to
+                # [2, 110000] (10478 valid values) to actually exceed the
+                # cap and hit check_sweep_size's fast-fail path, rather
+                # than running the full (very slow) analysis sweep.
+                "--param-sweep",
+                "gf_order:2:110000",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+
+    def test_plain_analysis_still_requires_gf_order_without_param_sweep(
+        self, monkeypatch
+    ):
+        # Regression guard: --param-sweep's positional-args relaxation
+        # must NOT make GF_ORDER optional for every other invocation.
+        csv_path_arg = "irrelevant.csv"  # file need not exist; parse_args fails first
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", csv_path_arg])
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_list_versions_errors(self, tmp_path, monkeypatch):
+        # A sweep over a lookup-only operation makes no sense: --param-sweep
+        # combined with --list-versions (etc.) must be rejected, same as
+        # Task 4's multi-row-CSV-plus-lookup-flag check.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--list-versions",
+                "--param-sweep",
+                "gf_order:2:9",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
