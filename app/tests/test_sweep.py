@@ -9,6 +9,7 @@ from lfsr.sweep import (
     parse_param_sweep_spec,
     run_sweep_item,
 )
+from lfsr.constants import MAX_CSV_ROWS
 
 
 class TestParseParamSweepSpec:
@@ -54,6 +55,24 @@ class TestGfOrderSweepValues:
 
     def test_single_value_range(self):
         assert gf_order_sweep_values(5, 5) == [5]
+
+    def test_oversized_raw_range_fails_fast_before_primality_scan(self):
+        # M1: the RAW range (end - start + 1) is checked against
+        # MAX_CSV_ROWS before any primality filtering, so an oversized
+        # range must raise immediately rather than scanning it.
+        import time
+
+        # Pathological range from the function's own docstring: without
+        # the raw-size check this would scan ~10^10 candidates.
+        start = 2
+        end = 10_000_000_000
+        assert end - start + 1 > MAX_CSV_ROWS
+        began = time.perf_counter()
+        with pytest.raises(ValueError, match="exceeding the maximum") as exc_info:
+            gf_order_sweep_values(start, end)
+        elapsed = time.perf_counter() - began
+        assert str(MAX_CSV_ROWS) in str(exc_info.value)
+        assert elapsed < 2.0, f"fast-fail took {elapsed:.2f}s"
 
 
 class TestCheckSweepSize:

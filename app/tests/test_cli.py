@@ -2738,6 +2738,25 @@ class TestParamSweep:
             cli_main()
         assert exc_info.value.code == 1
 
+    def test_param_sweep_empty_filtered_range_is_error(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # M2: 0 and 1 are both below MIN_GF_ORDER=2, so no valid field
+        # order exists in [0, 1]. An empty filtered range must be a hard
+        # error, not a silent no-op sweep.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:0:1"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "no valid field orders in range" in capsys.readouterr().err
+
     def test_plain_analysis_still_requires_gf_order_without_param_sweep(
         self, monkeypatch
     ):
