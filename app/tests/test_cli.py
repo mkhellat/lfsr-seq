@@ -2726,6 +2726,81 @@ class TestSweepValidationErrors:
         cli_main()  # must not raise
 
 
+class TestCrossCheckExternal:
+    def test_gf2_prints_agreement(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,0,0,1\n")  # x^4+x^3+1, primitive
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2", "--cross-check-external"],
+        )
+        cli_main()  # must not raise
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert "Cross-Check: PyLFSR" in out_content
+        assert "lfsr-seq period: 15" in out_content
+        assert "PyLFSR period: 15" in out_content
+        assert "Period match: True" in out_content
+        assert "Trajectory match: True" in out_content
+
+    def test_gf_order_greater_than_2_is_skipped_not_crashed(
+        self, tmp_path, monkeypatch
+    ):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "3", "--cross-check-external"],
+        )
+        cli_main()  # must not raise
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert "SKIPPED" in out_content
+        assert "GF(2)" in out_content
+
+    def test_runs_once_per_row_in_a_multi_row_csv_sweep(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text("1,0,0,1\n1,1,0,0\n")  # both primitive, period 15
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2", "--cross-check-external"],
+        )
+        cli_main()  # must not raise
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert out_content.count("Cross-Check: PyLFSR") == 2
+
+    def test_param_sweep_with_cross_check_external_only_runs_gf2_items(
+        self, tmp_path, monkeypatch
+    ):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,0,0,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--cross-check-external",
+                "--param-sweep",
+                "gf_order:2:4",
+            ],
+        )
+        cli_main()  # must not raise -- cross_check_external itself
+        # handles unsupported field orders by reporting SKIPPED, not by
+        # crashing or needing --param-sweep-level special-casing.
+        # gf_order_sweep_values(2, 4) == [2, 3, 4] (2 prime, 3 prime, 4=2^2
+        # prime power) -- 3 sweep items, not 2.
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert out_content.count("Cross-Check: PyLFSR") == 3  # gf_order 2,3,4
+        assert "Period match: True" in out_content  # the gf_order=2 item
+        assert "SKIPPED" in out_content  # the gf_order=3,4 items
+
+
 class TestParamSweep:
     def test_param_sweep_without_gf_order_positional_succeeds(
         self, tmp_path, monkeypatch

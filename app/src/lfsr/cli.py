@@ -757,6 +757,16 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
     )
 
     theoretical_group.add_argument(
+        "--cross-check-external",
+        action="store_true",
+        help=(
+            "Cross-check period/state-trajectory against PyLFSR, an "
+            "independent third-party library (GF(2) only; requires "
+            "'pip install lfsr-seq[cross-check]')."
+        ),
+    )
+
+    theoretical_group.add_argument(
         "--benchmark",
         action="store_true",
         help="Run performance benchmarks for analysis methods.",
@@ -1121,6 +1131,7 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
             or parsed_args.benchmark
             or parsed_args.reproducibility_report
             or parsed_args.annotate
+            or parsed_args.cross_check_external
         )
         if not _param_sweep_analysis_flags:
             parser.error(
@@ -1515,6 +1526,7 @@ def cli_main() -> None:
                 or args.annotate_version
                 or args.annotate
                 or args.param_sweep
+                or args.cross_check_external
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
@@ -1939,6 +1951,47 @@ def cli_main() -> None:
                         else:
                             print(
                                 "No matching results found in database",
+                                file=output_file,
+                            )
+                        print("=" * 70, file=output_file)
+
+                    # Cross-check against PyLFSR (independent library)
+                    if args.cross_check_external:
+                        from lfsr.cross_check import cross_check_external
+
+                        cc_result = cross_check_external(
+                            coefficients, gf_order_value, C
+                        )
+                        print("=" * 70, file=output_file)
+                        print("Cross-Check: PyLFSR", file=output_file)
+                        print("=" * 70, file=output_file)
+                        if not cc_result["field_order_supported"]:
+                            print(
+                                "SKIPPED: --cross-check-external only supports "
+                                f"GF(2); this run used GF({gf_order_value}).",
+                                file=output_file,
+                            )
+                        elif not cc_result["pylfsr_available"]:
+                            print(
+                                "SKIPPED: pylfsr is not installed. Install "
+                                "with: pip install lfsr-seq[cross-check]",
+                                file=output_file,
+                            )
+                        else:
+                            print(
+                                f"lfsr-seq period: {cc_result['lfsr_seq_period']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"PyLFSR period: {cc_result['pylfsr_period']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Period match: {cc_result['period_match']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Trajectory match: {cc_result['trajectory_match']}",
                                 file=output_file,
                             )
                         print("=" * 70, file=output_file)
