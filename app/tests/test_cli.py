@@ -2540,6 +2540,90 @@ class TestSweepLoopingFlags:
         assert out_content.count("Performance Benchmarking") == 3
         assert "WARNING: sweep item 2 failed" in captured.err
 
+    def test_multi_row_benchmark_output_has_numbered_coeffs_series_headers(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: a genuine multi-item sweep (is_sweep=True) prints a
+        # numbered "COEFFS SERIES N" section header per item, in order.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "COEFFS SERIES 1" in out_content
+        assert "COEFFS SERIES 2" in out_content
+        assert out_content.index("COEFFS SERIES 1") < out_content.index(
+            "COEFFS SERIES 2"
+        )
+
+    def test_single_row_benchmark_output_has_no_sweep_section_header(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: a single-item (non-sweep) invocation must NOT grow
+        # the new sweep-only section headers.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "COEFFS SERIES" not in out_content
+        assert "GF_ORDER SWEEP" not in out_content
+
+    def test_export_latex_collision_warning_printed_once_not_per_row(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I4: --export-latex writes to one fixed path given once
+        # on the command line; in a multi-item sweep each item's output
+        # would silently overwrite the previous one. The warning must be
+        # printed once (the first time it's seen), not once per sweep item.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        latex_out = tmp_path / "out.tex"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_out)],
+        )
+        cli_main()
+        captured = capsys.readouterr()
+        assert captured.err.count("writes to a single") == 1
+        assert "--export-latex" in captured.err
+
+    def test_all_rows_bad_exits_1_with_all_failed_message(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I2: a multi-item sweep where EVERY item fails must
+        # exit 1 (not 0), with a message naming that all sweep items
+        # failed -- distinct from the "one bad row, rest continue" case
+        # above (test_one_bad_row_warns_and_skips_rest_continue), where
+        # `any(...)` of the collected run_sweep_item results is True and
+        # the run exits 0.
+        csv_path = tmp_path / "all_bad.csv"
+        csv_path.write_text(
+            "5,1,0\n7,1,0,1\n"
+        )  # both coefficients out of range for GF(2)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "WARNING: sweep item 1 failed" in captured.err
+        assert "WARNING: sweep item 2 failed" in captured.err
+        assert "all 2 sweep items failed" in captured.err
+
     def test_core_analysis_path_unchanged_still_aborts_on_bad_row(
         self, tmp_path, monkeypatch
     ):
@@ -2795,6 +2879,128 @@ class TestParamSweep:
         with pytest.raises(SystemExit) as exc_info:
             cli_main()
         assert exc_info.value.code == 2
+
+    def test_param_sweep_with_tmto_attack_errors(self, tmp_path, monkeypatch):
+        # Finding I1: --param-sweep is isolated from unrelated flag groups
+        # -- --tmto-attack is not one of the theoretical-analysis flags
+        # --param-sweep re-runs, so combining them must be rejected at
+        # parse_args() with SystemExit(2), naming the conflicting flag.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--tmto-attack",
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_ml_flag_errors(self, tmp_path, monkeypatch, capsys):
+        # Finding I1: an ML flag (--predict-period) is also outside the
+        # theoretical-analysis flag group --param-sweep supports.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--predict-period",
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "--predict-period" in capsys.readouterr().err
+
+    def test_param_sweep_with_visualization_flag_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I1: a visualization flag (--plot-period-distribution) is
+        # also outside the theoretical-analysis flag group.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--plot-period-distribution",
+                str(tmp_path / "plot.png"),
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "--plot-period-distribution" in capsys.readouterr().err
+
+    def test_param_sweep_with_no_analysis_flag_at_all_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I1: --param-sweep combined with NONE of the actual
+        # theoretical-analysis flags (not even --benchmark) must also
+        # error at parse_args() with SystemExit(2).
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--param-sweep", "gf_order:2:5"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "requires at least one analysis flag" in capsys.readouterr().err
+
+    def test_param_sweep_output_has_numbered_gf_order_sweep_headers(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: --param-sweep's own per-item loop prints "GF_ORDER
+        # SWEEP N (value=X)" headers, not "COEFFS SERIES N" (that header
+        # is for the CSV-row sweep loop only). gf_order:2:5 yields the
+        # valid field orders 2, 3, 4, 5 (all primes/prime powers) -> 4
+        # items.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:5"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert "GF_ORDER SWEEP 1 (value=2)" in out_content
+        assert "GF_ORDER SWEEP 2 (value=3)" in out_content
+        assert "GF_ORDER SWEEP 3 (value=4)" in out_content
+        assert "GF_ORDER SWEEP 4 (value=5)" in out_content
+        assert out_content.index("GF_ORDER SWEEP 1 (value=2)") < out_content.index(
+            "GF_ORDER SWEEP 2 (value=3)"
+        )
+        assert out_content.index("GF_ORDER SWEEP 2 (value=3)") < out_content.index(
+            "GF_ORDER SWEEP 3 (value=4)"
+        )
+        assert out_content.index("GF_ORDER SWEEP 3 (value=4)") < out_content.index(
+            "GF_ORDER SWEEP 4 (value=5)"
+        )
+        assert "COEFFS SERIES" not in out_content
 
 
 # ---------------------------------------------------------------------------
