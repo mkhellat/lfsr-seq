@@ -78,7 +78,7 @@ jobs:
     # doesn't leave it untested; it's just not exercised *this* way in CI.
     - name: Install lfsr-seq with dev dependencies
       working-directory: app
-      run: pip install -e ".[dev,visualization]"
+      run: pip install -e ".[dev,visualization,cross-check]"
 
     - name: Run tests (coverage gate enforced via pyproject.toml's --cov-fail-under=90)
       working-directory: app
