@@ -2,6 +2,7 @@ import sys
 
 import pytest
 
+from lfsr.constants import MAX_CSV_ROWS
 from lfsr.sweep import (
     SUPPORTED_SWEEP_PARAMS,
     check_sweep_size,
@@ -9,7 +10,6 @@ from lfsr.sweep import (
     parse_param_sweep_spec,
     run_sweep_item,
 )
-from lfsr.constants import MAX_CSV_ROWS
 
 
 class TestParseParamSweepSpec:
