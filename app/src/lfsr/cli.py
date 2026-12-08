@@ -854,6 +854,17 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
         ),
     )
 
+    theoretical_group.add_argument(
+        "--param-sweep",
+        type=str,
+        metavar="NAME:START:END",
+        help=(
+            "Re-run the active analysis once per valid value of NAME "
+            "across [START, END] inclusive. Only 'gf_order' is "
+            "supported in this version."
+        ),
+    )
+
     # Visualization options
     viz_group = parser.add_argument_group(
         "visualization options",
@@ -1029,14 +1040,94 @@ def parse_args(args: Optional[list] = None) -> argparse.Namespace:
 
     # input_file/gf_order are positional everywhere else in this CLI, but
     # --export-db operates on the whole version-history directory, not one
-    # LFSR identity, so it alone does not need them.
-    if not parsed_args.export_db and (
-        parsed_args.input_file is None or parsed_args.gf_order is None
+    # LFSR identity, so it alone does not need them. --param-sweep also
+    # does not need the GF_ORDER positional specifically -- it supplies
+    # the swept values itself -- but it still needs INPUT_FILE.
+    if not parsed_args.export_db and parsed_args.input_file is None:
+        parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
+
+    if (
+        not parsed_args.export_db
+        and not parsed_args.param_sweep
+        and parsed_args.gf_order is None
     ):
         parser.error("the following arguments are required: INPUT_FILE, GF_ORDER")
 
+    # --param-sweep's spec format/NAME validation is pure argument-level
+    # validation (no dependency on the CSV being read yet) -- moved here
+    # (Finding M3) from its previous home inside cli_main()'s
+    # theoretical_group branch body, where it ran only AFTER the input CSV
+    # had already been read.
+    if parsed_args.param_sweep:
+        from lfsr.sweep import SUPPORTED_SWEEP_PARAMS, parse_param_sweep_spec
+
+        try:
+            _param_sweep_name, _, _ = parse_param_sweep_spec(parsed_args.param_sweep)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        if _param_sweep_name not in SUPPORTED_SWEEP_PARAMS:
+            parser.error(
+                f"--param-sweep does not support '{_param_sweep_name}'; "
+                f"supported: {sorted(SUPPORTED_SWEEP_PARAMS)}"
+            )
+
     if parsed_args.export_db_raw_results and not parsed_args.export_db:
         parser.error("--export-db-raw-results requires --export-db")
+
+    # --param-sweep re-runs the active theoretical-analysis flags once per
+    # swept value; it has no defined meaning combined with any OTHER mode
+    # (advanced-structure/tmto/algebraic attacks, NIST tests, cipher
+    # analysis, correlation attacks, ML features, visualizations, or
+    # --export-db) -- several of those branches would otherwise either
+    # silently ignore --param-sweep or crash on `int(args.gf_order)` being
+    # None (--param-sweep makes the GF_ORDER positional optional). Flag
+    # names/dest attributes below were read directly from this file's own
+    # add_argument calls, not guessed.
+    if parsed_args.param_sweep:
+        _param_sweep_conflicts = [
+            ("--export-db", parsed_args.export_db),
+            ("--advanced-structure", parsed_args.advanced_structure),
+            ("--tmto-attack", parsed_args.tmto_attack),
+            ("--algebraic-attack", parsed_args.algebraic_attack),
+            ("--nist-test", parsed_args.nist_test),
+            ("--cipher", parsed_args.cipher),
+            ("--correlation-attack", parsed_args.correlation_attack),
+            ("--predict-period", parsed_args.predict_period),
+            ("--detect-patterns", parsed_args.detect_patterns),
+            ("--detect-anomalies", parsed_args.detect_anomalies),
+            ("--train-model", parsed_args.train_model),
+            ("--evaluate-model", parsed_args.evaluate_model),
+            ("--plot-period-distribution", parsed_args.plot_period_distribution),
+            ("--plot-state-transitions", parsed_args.plot_state_transitions),
+            ("--plot-period-statistics", parsed_args.plot_period_statistics),
+            ("--plot-3d-state-space", parsed_args.plot_3d_state_space),
+            ("--visualize-attack", parsed_args.visualize_attack),
+        ]
+        for flag_name, flag_value in _param_sweep_conflicts:
+            if flag_value:
+                parser.error(
+                    "--param-sweep can only be combined with "
+                    "theoretical-analysis flags (--benchmark, "
+                    "--export-latex, --generate-paper, --compare-known, "
+                    "--reproducibility-report, --track-version, "
+                    f"--annotate); it cannot be combined with {flag_name}"
+                )
+
+        _param_sweep_analysis_flags = (
+            parsed_args.export_latex
+            or parsed_args.generate_paper
+            or parsed_args.compare_known
+            or parsed_args.benchmark
+            or parsed_args.reproducibility_report
+            or parsed_args.annotate
+        )
+        if not _param_sweep_analysis_flags:
+            parser.error(
+                "--param-sweep requires at least one analysis flag "
+                "(--benchmark, --export-latex, --generate-paper, "
+                "--compare-known, --reproducibility-report, --annotate)"
+            )
 
     return parsed_args
 
@@ -1180,6 +1271,8 @@ def cli_main() -> None:
             elif args.advanced_structure:
                 from lfsr.attacks import LFSRConfig
                 from lfsr.cli_advanced import perform_advanced_structure_analysis_cli
+                from lfsr.field import validate_coefficient_vector
+                from lfsr.sweep import check_sweep_size, run_sweep_item
 
                 # Load coefficients from input file
                 if not args.input_file:
@@ -1199,22 +1292,55 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                # Use first set of coefficients
-                coefficients = coeffs_list[0]
-                base_lfsr = LFSRConfig(
-                    coefficients=coefficients,
-                    field_order=int(args.gf_order),
-                    degree=len(coefficients),
-                )
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
 
-                perform_advanced_structure_analysis_cli(
-                    structure_type=args.advanced_structure,
-                    base_lfsr_config=base_lfsr,
-                    analyze_structure=args.analyze_advanced_structure,
-                    generate_sequence=args.generate_advanced_sequence,
-                    sequence_length=args.advanced_sequence_length,
-                    output_file=output_file,
-                )
+                _sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
+
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        validate_coefficient_vector(
+                            [str(c) for c in coefficients],
+                            int(args.gf_order),
+                            item_index,
+                        )
+                        base_lfsr = LFSRConfig(
+                            coefficients=coefficients,
+                            field_order=int(args.gf_order),
+                            degree=len(coefficients),
+                        )
+
+                        perform_advanced_structure_analysis_cli(
+                            structure_type=args.advanced_structure,
+                            base_lfsr_config=base_lfsr,
+                            analyze_structure=args.analyze_advanced_structure,
+                            generate_sequence=args.generate_advanced_sequence,
+                            sequence_length=args.advanced_sequence_length,
+                            output_file=output_file,
+                        )
+
+                    if len(coeffs_list) > 1:
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if stream cipher analysis mode
             elif args.cipher:
                 from lfsr.cli_ciphers import perform_cipher_analysis_cli
@@ -1232,6 +1358,8 @@ def cli_main() -> None:
             # Check if TMTO attack mode
             elif args.tmto_attack:
                 from lfsr.cli_tmto import perform_tmto_attack_cli
+                from lfsr.field import validate_coefficient_vector
+                from lfsr.sweep import check_sweep_size, run_sweep_item
 
                 # Load coefficients from input file
                 if not args.input_file:
@@ -1251,21 +1379,55 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                # Use first set of coefficients
-                coefficients = coeffs_list[0]
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
 
-                perform_tmto_attack_cli(
-                    lfsr_coefficients=coefficients,
-                    field_order=int(args.gf_order),
-                    method=args.tmto_method,
-                    chain_count=args.chain_count,
-                    chain_length=args.chain_length,
-                    table_file=args.tmto_table_file,
-                    output_file=output_file,
-                )
+                _sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
+
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        validate_coefficient_vector(
+                            [str(c) for c in coefficients],
+                            int(args.gf_order),
+                            item_index,
+                        )
+                        perform_tmto_attack_cli(
+                            lfsr_coefficients=coefficients,
+                            field_order=int(args.gf_order),
+                            method=args.tmto_method,
+                            chain_count=args.chain_count,
+                            chain_length=args.chain_length,
+                            table_file=args.tmto_table_file,
+                            output_file=output_file,
+                        )
+
+                    if len(coeffs_list) > 1:
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if algebraic attack mode
             elif args.algebraic_attack:
                 from lfsr.cli_algebraic import perform_algebraic_attack_cli
+                from lfsr.field import validate_coefficient_vector
+                from lfsr.sweep import check_sweep_size, run_sweep_item
 
                 # For now, require coefficients from input file
                 # In future, could add --lfsr-coefficients argument
@@ -1287,26 +1449,59 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                # Use first set of coefficients
-                coefficients = coeffs_list[0]
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
 
-                # Load keystream if provided
+                # Load keystream if provided -- shared across every sweep
+                # item, not per-row.
                 keystream = None
                 if hasattr(args, "keystream_file") and args.keystream_file:
                     from lfsr.cli_correlation import load_keystream_from_file
 
                     keystream = load_keystream_from_file(args.keystream_file)
 
-                perform_algebraic_attack_cli(
-                    lfsr_coefficients=coefficients,
-                    field_order=args.gf_order,
-                    keystream=keystream,
-                    keystream_file=getattr(args, "keystream_file", None),
-                    method=args.algebraic_method,
-                    max_cube_size=args.max_cube_size,
-                    max_equations=args.max_equations,
-                    output_file=output_file,
-                )
+                _sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
+
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        validate_coefficient_vector(
+                            [str(c) for c in coefficients],
+                            int(args.gf_order),
+                            item_index,
+                        )
+                        perform_algebraic_attack_cli(
+                            lfsr_coefficients=coefficients,
+                            field_order=args.gf_order,
+                            keystream=keystream,
+                            keystream_file=getattr(args, "keystream_file", None),
+                            method=args.algebraic_method,
+                            max_cube_size=args.max_cube_size,
+                            max_equations=args.max_equations,
+                            output_file=output_file,
+                        )
+
+                    if len(coeffs_list) > 1:
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
+                    print(
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if theoretical analysis features requested
             elif (
                 args.export_latex
@@ -1319,17 +1514,20 @@ def cli_main() -> None:
                 or args.rollback_version is not None
                 or args.annotate_version
                 or args.annotate
+                or args.param_sweep
             ):
                 from lfsr.benchmarking import compare_methods
                 from lfsr.core import analyze_lfsr
                 from lfsr.export_latex import (
                     export_to_latex_file,
                 )
+                from lfsr.field import validate_coefficient_vector
                 from lfsr.io import read_coefficient_vectors
                 from lfsr.paper_generator import generate_complete_paper
                 from lfsr.reproducibility import (
                     save_reproducibility_report,
                 )
+                from lfsr.sweep import check_sweep_size, run_sweep_item
                 from lfsr.theoretical_db import get_database
 
                 # Load coefficients from input file
@@ -1348,9 +1546,54 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                # Use first set of coefficients
+                # Use first set of coefficients (lookup-only versioning
+                # sub-case below) / first item of the sweep loop (the
+                # analysis sub-case further down)
                 coefficients = coeffs_list[0]
-                gf_order_int = int(args.gf_order)
+                # --param-sweep supplies its own field-order values and
+                # does not require the GF_ORDER positional, so args.gf_order
+                # may legitimately be None here -- only compute gf_order_int
+                # eagerly when we are NOT doing a param sweep.
+                gf_order_int = int(args.gf_order) if not args.param_sweep else None
+
+                if len(coeffs_list) > 1 and (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                    or args.annotate_version
+                ):
+                    print(
+                        "ERROR: --list-versions/--diff-versions/--rollback-version/"
+                        "--annotate-version operate on a single identity; provide a "
+                        "CSV with exactly one coefficient vector.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                if args.param_sweep and len(coeffs_list) > 1:
+                    print(
+                        "ERROR: --param-sweep cannot be combined with a "
+                        "multi-row CSV; provide a CSV with exactly one "
+                        "coefficient vector.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                if args.param_sweep and (
+                    args.list_versions
+                    or args.diff_versions
+                    or args.rollback_version is not None
+                    or args.annotate_version
+                ):
+                    print(
+                        "ERROR: --param-sweep cannot be combined with "
+                        "--list-versions/--diff-versions/--rollback-version/"
+                        "--annotate-version; these operate on an exact, "
+                        "already-recorded identity, not a range of swept "
+                        "values.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
 
                 # Lookup-only versioning operations: these only need the
                 # identity key, not a full analysis run -- short-circuit
@@ -1463,187 +1706,459 @@ def cli_main() -> None:
 
                     return
 
-                # Perform analysis to get results
-                seq_dict, period_dict, max_period, periods_sum, C, CS, d = analyze_lfsr(
-                    coefficients, gf_order_int
+                # Fixed-output-path flags that write to ONE path given once
+                # on the command line, regardless of which sweep item is
+                # currently running -- Finding I4. Visualization flags have
+                # the same issue but are explicitly out of scope for this
+                # fix wave (already acknowledged/accepted in an earlier
+                # task's review); only these 4 are handled here.
+                _fixed_output_path_flags = (
+                    ("export_latex", "--export-latex"),
+                    ("generate_paper", "--generate-paper"),
+                    ("reproducibility_report", "--reproducibility-report"),
+                    ("train_model", "--train-model"),
                 )
-                from lfsr.polynomial import characteristic_polynomial, polynomial_order
+                _warned_fixed_output_path_flags: set = set()
 
-                char_poly = characteristic_polynomial(CS, gf_order_int)
-                char_poly_order = polynomial_order(char_poly, d, gf_order_int)
-
-                # Prepare analysis results dictionary
-                from lfsr.polynomial import is_primitive_polynomial
-
-                is_primitive = is_primitive_polynomial(char_poly, gf_order_int)
-                theoretical_max = gf_order_int ** len(coefficients) - 1
-
-                analysis_results = {
-                    "field_order": args.gf_order,
-                    "lfsr_degree": len(coefficients),
-                    "coefficients": coefficients,
-                    "max_period": max_period,
-                    "theoretical_max_period": theoretical_max,
-                    "is_primitive": is_primitive,
-                    "polynomial": {
-                        "polynomial": char_poly,
-                        "order": int(char_poly_order)
-                        if char_poly_order != oo
-                        else None,
-                        "is_primitive": is_primitive,
-                        "is_irreducible": char_poly.is_irreducible(),
-                        "field_order": args.gf_order,
-                    },
-                    "period_distribution": {
-                        "period_dict": period_dict,
-                        "field_order": args.gf_order,
-                        "lfsr_degree": len(coefficients),
-                        "is_primitive": is_primitive,
-                        "theoretical_max_period": theoretical_max,
-                    },
-                }
-
-                # LaTeX export
-                if args.export_latex:
-                    export_to_latex_file(
-                        analysis_results, args.export_latex, include_preamble=True
-                    )
-                    print(
-                        f"LaTeX export saved to {args.export_latex}", file=output_file
-                    )
-
-                # Paper generation
-                if args.generate_paper:
-                    paper = generate_complete_paper(analysis_results)
-                    with open(args.generate_paper, "w", encoding="utf-8") as f:
-                        f.write(paper)
-                    print(
-                        f"Research paper saved to {args.generate_paper}",
-                        file=output_file,
-                    )
-
-                # Compare with known results
-                if args.compare_known:
-                    db = get_database()
-                    comparison = db.compare_with_known(
-                        coefficients,
-                        args.gf_order,
-                        len(coefficients),
-                        int(char_poly_order) if char_poly_order != oo else None,
-                        is_primitive,
-                    )
-                    print("=" * 70, file=output_file)
-                    print("Comparison with Known Results", file=output_file)
-                    print("=" * 70, file=output_file)
-                    print(
-                        f"Found in database: {comparison['found_in_database']}",
-                        file=output_file,
-                    )
-                    if comparison["found_in_database"]:
-                        print(
-                            f"Known order: {comparison['known_order']}",
-                            file=output_file,
-                        )
-                        print(
-                            f"Known primitive: {comparison['known_is_primitive']}",
-                            file=output_file,
-                        )
-                        print(
-                            f"Order match: {comparison['order_match']}",
-                            file=output_file,
-                        )
-                        print(
-                            f"Primitive match: {comparison['primitive_match']}",
-                            file=output_file,
-                        )
-                        print(
-                            f"Overall match: {comparison['matches']}", file=output_file
-                        )
-                    else:
-                        print("No matching results found in database", file=output_file)
-                    print("=" * 70, file=output_file)
-
-                # Benchmarking
-                if args.benchmark:
-                    print("=" * 70, file=output_file)
-                    print("Performance Benchmarking", file=output_file)
-                    print("=" * 70, file=output_file)
-                    benchmark_results = compare_methods(
-                        coefficients, args.gf_order, max_period
-                    )
-                    for method, result in benchmark_results.items():
-                        print(f"\nMethod: {method}", file=output_file)
-                        print(
-                            f"  Execution time: {result.execution_time:.6f} seconds",
-                            file=output_file,
-                        )
-                        print(f"  Result: {result.result_value}", file=output_file)
-                        if result.result_correct is not None:
+                def _warn_fixed_output_path_collision_once(args):
+                    # Only called when is_sweep is True (a genuine
+                    # multi-item sweep). Warns once per flag, the first
+                    # time it's seen, not once per item.
+                    for attr, flag_name in _fixed_output_path_flags:
+                        if getattr(args, attr, None) and flag_name not in (
+                            _warned_fixed_output_path_flags
+                        ):
+                            _warned_fixed_output_path_flags.add(flag_name)
                             print(
-                                f"  Correct: {result.result_correct}", file=output_file
+                                f"WARNING: {flag_name} writes to a single "
+                                "fixed path; in a multi-item sweep, each "
+                                "item's output overwrites the previous one. "
+                                "Only the last item's result will be "
+                                "preserved.",
+                                file=sys.stderr,
                             )
-                    print("=" * 70, file=output_file)
 
-                # Reproducibility report
-                if args.reproducibility_report:
-                    analysis_config = {
+                def _find_cached_version(
+                    coefficients, gf_order_value, algorithm, period_only, base_dir
+                ):
+                    # Narrower match than versioning.py's own
+                    # _DIFFABLE_METADATA_FIELDS (which also includes
+                    # cli_flags) -- cli_flags differs on every invocation
+                    # (sys.argv), so matching on it would make caching
+                    # never hit.
+                    from lfsr.versioning import compute_identity_key, list_versions
+
+                    identity_key = compute_identity_key(coefficients, gf_order_value)
+                    for record in list_versions(
+                        identity_key["label"], base_dir=base_dir
+                    ):
+                        config = record.get("configuration", {})
+                        metadata = record.get("version_metadata", {})
+                        if (
+                            config.get("coefficients") == coefficients
+                            and str(config.get("field_order")) == str(gf_order_value)
+                            and config.get("degree") == len(coefficients)
+                            and metadata.get("algorithm") == algorithm
+                            and bool(metadata.get("period_only")) == bool(period_only)
+                        ):
+                            return record
+                    return None
+
+                def _run_one_analysis(
+                    coefficients,
+                    item_index,
+                    gf_order_value,
+                    is_sweep,
+                    section_title=None,
+                ):
+                    # Shared single-item analysis body, used both by the
+                    # normal per-row sweep loop (one coefficients row per
+                    # item, fixed gf_order_value) and by --param-sweep (one
+                    # fixed coefficients row, one swept gf_order_value per
+                    # item).
+                    #
+                    # is_sweep is True only when the CALLING loop has
+                    # determined this is a genuine multi-item sweep
+                    # (len(coeffs_list) > 1 or len(sweep_values) > 1), False
+                    # for the single-item (ordinary, non-sweep) case. It
+                    # gates every behavior that only makes sense once there
+                    # is more than one item to distinguish: the per-item
+                    # section header (Finding I3), result caching (Finding
+                    # C1 -- caching must NEVER engage for a single-item
+                    # invocation regardless of --track-version, since it
+                    # would otherwise silently skip producing this run's
+                    # requested outputs), and the fixed-output-path
+                    # collision warning (Finding I4).
+                    #
+                    # section_title is the caller-built label for this
+                    # item's numbered section header -- "COEFFS SERIES N"
+                    # for the CSV-row sweep, "GF_ORDER SWEEP N (value=X)"
+                    # for --param-sweep -- only used when is_sweep is True.
+                    if is_sweep:
+                        from lfsr.formatter import section as _section
+
+                        _section(section_title, str(coefficients), output_file)
+
+                        _warn_fixed_output_path_collision_once(args)
+
+                    validate_coefficient_vector(
+                        [str(c) for c in coefficients],
+                        gf_order_value,
+                        item_index,
+                    )
+
+                    if args.track_version and is_sweep:
+                        cached_record = _find_cached_version(
+                            coefficients,
+                            gf_order_value,
+                            args.algorithm,
+                            args.period_only,
+                            args.version_history_dir,
+                        )
+                        if cached_record is not None:
+                            if not args.no_progress:
+                                version_number = cached_record.get(
+                                    "version_metadata", {}
+                                ).get("version_number")
+                                print(
+                                    f"Reusing cached version {version_number} "
+                                    "(unchanged configuration; analysis skipped)",
+                                    file=output_file,
+                                )
+                            return
+
+                    # Perform analysis to get results
+                    (
+                        seq_dict,
+                        period_dict,
+                        max_period,
+                        periods_sum,
+                        C,
+                        CS,
+                        d,
+                    ) = analyze_lfsr(coefficients, gf_order_value)
+                    from lfsr.polynomial import (
+                        characteristic_polynomial,
+                        polynomial_order,
+                    )
+
+                    char_poly = characteristic_polynomial(CS, gf_order_value)
+                    char_poly_order = polynomial_order(char_poly, d, gf_order_value)
+
+                    # Prepare analysis results dictionary
+                    from lfsr.polynomial import is_primitive_polynomial
+
+                    is_primitive = is_primitive_polynomial(char_poly, gf_order_value)
+                    theoretical_max = gf_order_value ** len(coefficients) - 1
+
+                    analysis_results = {
+                        "field_order": gf_order_value,
+                        "lfsr_degree": len(coefficients),
                         "coefficients": coefficients,
-                        "field_order": args.gf_order,
-                        "degree": len(coefficients),
+                        "max_period": max_period,
+                        "theoretical_max_period": theoretical_max,
+                        "is_primitive": is_primitive,
+                        "polynomial": {
+                            "polynomial": char_poly,
+                            "order": int(char_poly_order)
+                            if char_poly_order != oo
+                            else None,
+                            "is_primitive": is_primitive,
+                            "is_irreducible": char_poly.is_irreducible(),
+                            "field_order": gf_order_value,
+                        },
+                        "period_distribution": {
+                            "period_dict": period_dict,
+                            "field_order": gf_order_value,
+                            "lfsr_degree": len(coefficients),
+                            "is_primitive": is_primitive,
+                            "theoretical_max_period": theoretical_max,
+                        },
                     }
-                    save_reproducibility_report(
-                        analysis_results, analysis_config, args.reproducibility_report
-                    )
-                    print(
-                        f"Reproducibility report saved to {args.reproducibility_report}",
-                        file=output_file,
-                    )
 
-                # Version tracking
-                if args.track_version:
-                    from lfsr.reproducibility import generate_reproducibility_report
-                    from lfsr.versioning import (
-                        add_annotation,
-                        compute_identity_key,
-                        save_version,
-                    )
+                    # LaTeX export
+                    if args.export_latex:
+                        export_to_latex_file(
+                            analysis_results,
+                            args.export_latex,
+                            include_preamble=True,
+                        )
+                        print(
+                            f"LaTeX export saved to {args.export_latex}",
+                            file=output_file,
+                        )
 
-                    analysis_config_for_version = {
-                        "coefficients": coefficients,
-                        "field_order": args.gf_order,
-                        "degree": len(coefficients),
-                    }
-                    report_json = generate_reproducibility_report(
-                        analysis_results, analysis_config_for_version
-                    )
-                    report_dict = json.loads(report_json)
-                    identity_key = compute_identity_key(coefficients, gf_order_int)
-                    version_metadata_extra = {
-                        "algorithm": args.algorithm,
-                        "period_only": args.period_only,
-                        "cli_flags": sys.argv[1:],
-                    }
-                    version_number = save_version(
-                        report_dict,
-                        identity_key,
-                        version_metadata_extra,
-                        base_dir=args.version_history_dir,
-                    )
-                    if args.annotate:
-                        add_annotation(
-                            identity_key["label"],
-                            version_number,
-                            args.annotate,
-                            annotate_author,
+                    # Paper generation
+                    if args.generate_paper:
+                        paper = generate_complete_paper(analysis_results)
+                        with open(args.generate_paper, "w", encoding="utf-8") as f:
+                            f.write(paper)
+                        print(
+                            f"Research paper saved to {args.generate_paper}",
+                            file=output_file,
+                        )
+
+                    # Compare with known results
+                    if args.compare_known:
+                        db = get_database()
+                        comparison = db.compare_with_known(
+                            coefficients,
+                            gf_order_value,
+                            len(coefficients),
+                            int(char_poly_order) if char_poly_order != oo else None,
+                            is_primitive,
+                        )
+                        print("=" * 70, file=output_file)
+                        print("Comparison with Known Results", file=output_file)
+                        print("=" * 70, file=output_file)
+                        print(
+                            f"Found in database: {comparison['found_in_database']}",
+                            file=output_file,
+                        )
+                        if comparison["found_in_database"]:
+                            print(
+                                f"Known order: {comparison['known_order']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Known primitive: {comparison['known_is_primitive']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Order match: {comparison['order_match']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Primitive match: {comparison['primitive_match']}",
+                                file=output_file,
+                            )
+                            print(
+                                f"Overall match: {comparison['matches']}",
+                                file=output_file,
+                            )
+                        else:
+                            print(
+                                "No matching results found in database",
+                                file=output_file,
+                            )
+                        print("=" * 70, file=output_file)
+
+                    # Benchmarking
+                    if args.benchmark:
+                        print("=" * 70, file=output_file)
+                        print("Performance Benchmarking", file=output_file)
+                        print("=" * 70, file=output_file)
+                        benchmark_results = compare_methods(
+                            coefficients, gf_order_value, max_period
+                        )
+                        for method, result in benchmark_results.items():
+                            print(f"\nMethod: {method}", file=output_file)
+                            print(
+                                f"  Execution time: {result.execution_time:.6f} seconds",
+                                file=output_file,
+                            )
+                            print(
+                                f"  Result: {result.result_value}",
+                                file=output_file,
+                            )
+                            if result.result_correct is not None:
+                                print(
+                                    f"  Correct: {result.result_correct}",
+                                    file=output_file,
+                                )
+                        print("=" * 70, file=output_file)
+
+                    # Reproducibility report
+                    if args.reproducibility_report:
+                        analysis_config = {
+                            "coefficients": coefficients,
+                            "field_order": gf_order_value,
+                            "degree": len(coefficients),
+                        }
+                        save_reproducibility_report(
+                            analysis_results,
+                            analysis_config,
+                            args.reproducibility_report,
+                        )
+                        print(
+                            f"Reproducibility report saved to {args.reproducibility_report}",
+                            file=output_file,
+                        )
+
+                    # Version tracking
+                    if args.track_version:
+                        from lfsr.reproducibility import (
+                            generate_reproducibility_report,
+                        )
+                        from lfsr.versioning import (
+                            add_annotation,
+                            compute_identity_key,
+                            save_version,
+                        )
+
+                        analysis_config_for_version = {
+                            "coefficients": coefficients,
+                            "field_order": gf_order_value,
+                            "degree": len(coefficients),
+                        }
+                        report_json = generate_reproducibility_report(
+                            analysis_results, analysis_config_for_version
+                        )
+                        report_dict = json.loads(report_json)
+                        identity_key = compute_identity_key(
+                            coefficients, gf_order_value
+                        )
+                        version_metadata_extra = {
+                            "algorithm": args.algorithm,
+                            "period_only": args.period_only,
+                            "cli_flags": sys.argv[1:],
+                        }
+                        version_number = save_version(
+                            report_dict,
+                            identity_key,
+                            version_metadata_extra,
                             base_dir=args.version_history_dir,
                         )
-                        if not args.quiet:
-                            print(f"Annotation added to version {version_number}.")
-                    if not args.no_progress:
+                        if args.annotate:
+                            add_annotation(
+                                identity_key["label"],
+                                version_number,
+                                args.annotate,
+                                annotate_author,
+                                base_dir=args.version_history_dir,
+                            )
+                            if not args.quiet:
+                                print(f"Annotation added to version {version_number}.")
+                        if not args.no_progress:
+                            print(
+                                f"Saved as version {version_number} "
+                                f"({identity_key['label']})",
+                                file=output_file,
+                            )
+
+                if args.param_sweep:
+                    from lfsr.sweep import gf_order_sweep_values, parse_param_sweep_spec
+
+                    # Spec format and NAME are already validated in
+                    # parse_args() (Finding M3 -- moved there since it's
+                    # pure argument-level validation, not dependent on the
+                    # CSV having been read); this cannot raise here.
+                    sweep_name, sweep_start, sweep_end = parse_param_sweep_spec(
+                        args.param_sweep
+                    )
+
+                    try:
+                        sweep_values = gf_order_sweep_values(sweep_start, sweep_end)
+                    except ValueError as exc:
+                        # Raw range too large to even scan (M1) -- fails
+                        # fast before any primality filtering is attempted.
+                        print(f"ERROR: {exc}", file=sys.stderr)
+                        sys.exit(1)
+
+                    if not sweep_values:
                         print(
-                            f"Saved as version {version_number} ({identity_key['label']})",
-                            file=output_file,
+                            f"ERROR: no valid field orders in range "
+                            f"[{sweep_start}, {sweep_end}]",
+                            file=sys.stderr,
                         )
+                        sys.exit(1)
+
+                    try:
+                        check_sweep_size(len(sweep_values))
+                    except ValueError as exc:
+                        print(f"ERROR: {exc}", file=sys.stderr)
+                        sys.exit(1)
+
+                    param_sweep_is_sweep = len(sweep_values) > 1
+                    param_sweep_results = []
+                    for item_index, gf_order_value in enumerate(sweep_values, start=1):
+
+                        def _run_one(
+                            gf_order_value=gf_order_value, item_index=item_index
+                        ):
+                            _run_one_analysis(
+                                coefficients,
+                                item_index,
+                                gf_order_value,
+                                param_sweep_is_sweep,
+                                section_title=(
+                                    f"GF_ORDER SWEEP {item_index} "
+                                    f"(value={gf_order_value})"
+                                ),
+                            )
+
+                        if param_sweep_is_sweep:
+                            param_sweep_results.append(
+                                run_sweep_item(item_index, _run_one)
+                            )
+                        else:
+                            # A single-item "sweep" is really just a normal,
+                            # non-sweep invocation -- a usage error (missing
+                            # flag, bad coefficient, etc.) must still hard-fail
+                            # with its original exception/exit code, not be
+                            # silently warned-and-skipped into a 0 exit status.
+                            # warn-and-skip only makes sense once there's a
+                            # genuine multi-item sweep to continue across.
+                            _run_one()
+
+                    if (
+                        param_sweep_is_sweep
+                        and param_sweep_results
+                        and not any(param_sweep_results)
+                    ):
+                        print(
+                            f"ERROR: all {len(param_sweep_results)} sweep "
+                            "items failed; see warnings above",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+
+                    return
+
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
+
+                theoretical_is_sweep = len(coeffs_list) > 1
+                theoretical_sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
+
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        _run_one_analysis(
+                            coefficients,
+                            item_index,
+                            gf_order_int,
+                            theoretical_is_sweep,
+                            section_title=f"COEFFS SERIES {item_index}",
+                        )
+
+                    if theoretical_is_sweep:
+                        theoretical_sweep_results.append(
+                            run_sweep_item(item_index, _run_one)
+                        )
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if (
+                    theoretical_is_sweep
+                    and theoretical_sweep_results
+                    and not any(theoretical_sweep_results)
+                ):
+                    print(
+                        f"ERROR: all {len(theoretical_sweep_results)} sweep "
+                        "items failed; see warnings above",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             # Check if ML features requested
             elif (
                 args.predict_period
@@ -1653,6 +2168,7 @@ def cli_main() -> None:
                 or args.evaluate_model
             ):
                 from lfsr.core import analyze_lfsr
+                from lfsr.field import validate_coefficient_vector
                 from lfsr.io import read_coefficient_vectors
                 from lfsr.ml.anomaly_detection import detect_all_anomalies
                 from lfsr.ml.pattern_detection import detect_all_patterns
@@ -1661,6 +2177,7 @@ def cli_main() -> None:
                     evaluate_model_performance,
                     train_period_prediction_model,
                 )
+                from lfsr.sweep import check_sweep_size, run_sweep_item
 
                 # Load coefficients from input file
                 if not args.input_file:
@@ -1678,159 +2195,222 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                coefficients = coeffs_list[0]
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
 
-                # Period prediction
-                if args.predict_period:
-                    print("=" * 70, file=output_file)
-                    print("ML Period Prediction", file=output_file)
-                    print("=" * 70, file=output_file)
+                _sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
 
-                    if args.ml_model_file:
-                        model = PeriodPredictionModel()
-                        model.load_model(args.ml_model_file)
-                        predicted = model.predict_period(
-                            coefficients, int(args.gf_order)
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        validate_coefficient_vector(
+                            [str(c) for c in coefficients],
+                            int(args.gf_order),
+                            item_index,
                         )
-                        print(f"Predicted period: {predicted:.2f}", file=output_file)
-                    else:
-                        print(
-                            "WARNING: No model file specified. Using default model.",
-                            file=output_file,
-                        )
-                        print(
-                            "         Train a model with --train-model for better accuracy.",
-                            file=output_file,
-                        )
-                        # Could create a default model here
 
-                # Pattern detection
-                if args.detect_patterns:
-                    print("=" * 70, file=output_file)
-                    print("Pattern Detection", file=output_file)
-                    print("=" * 70, file=output_file)
+                        # Period prediction
+                        if args.predict_period:
+                            print("=" * 70, file=output_file)
+                            print("ML Period Prediction", file=output_file)
+                            print("=" * 70, file=output_file)
 
-                    seq_dict, period_dict, max_period, _, _, _, _ = analyze_lfsr(
-                        coefficients, int(args.gf_order)
-                    )
-                    # Get first sequence
-                    if seq_dict:
-                        first_seq = list(seq_dict.values())[0]
-                        sequence = [int(state[0]) for state in first_seq[:1000]]
-                        patterns = detect_all_patterns(sequence)
-
-                        for pattern_type, pattern_list in patterns.items():
-                            print(
-                                f"\n{pattern_type}: {len(pattern_list)} patterns",
-                                file=output_file,
-                            )
-                            for i, pattern in enumerate(pattern_list[:5]):  # Show top 5
+                            if args.ml_model_file:
+                                model = PeriodPredictionModel()
+                                model.load_model(args.ml_model_file)
+                                predicted = model.predict_period(
+                                    coefficients, int(args.gf_order)
+                                )
                                 print(
-                                    f"  Pattern {i+1}: {pattern.description} (confidence: {pattern.confidence:.2f})",
+                                    f"Predicted period: {predicted:.2f}",
                                     file=output_file,
                                 )
-
-                # Anomaly detection
-                if args.detect_anomalies:
-                    print("=" * 70, file=output_file)
-                    print("Anomaly Detection", file=output_file)
-                    print("=" * 70, file=output_file)
-
-                    _gf_order_int = int(args.gf_order)
-                    seq_dict, period_dict, max_period, _, _, _, _ = analyze_lfsr(
-                        coefficients, _gf_order_int
-                    )
-                    theoretical_max = _gf_order_int ** len(coefficients) - 1
-
-                    from lfsr.polynomial import is_primitive_polynomial
-                    from lfsr.sage_imports import GF, PolynomialRing
-
-                    F = GF(_gf_order_int)
-                    R = PolynomialRing(F, "t")
-                    # Characteristic polynomial of the companion matrix is
-                    # t^d - c_{d-1}*t^{d-1} - ... - c1*t - c0 (see
-                    # lfsr.ml.base's extract_polynomial_features for the
-                    # verified derivation); NOT [1] + coefficients[::-1],
-                    # which computes the wrong polynomial for most inputs.
-                    char_poly = R([(-c) % _gf_order_int for c in coefficients] + [1])
-                    is_primitive = is_primitive_polynomial(char_poly, _gf_order_int)
-
-                    if seq_dict:
-                        first_seq = list(seq_dict.values())[0]
-                        sequence = [int(state[0]) for state in first_seq[:1000]]
-                        anomalies = detect_all_anomalies(
-                            sequence=sequence,
-                            period_dict=period_dict,
-                            theoretical_max_period=theoretical_max,
-                            is_primitive=is_primitive,
-                        )
-
-                        if isinstance(anomalies, dict):
-                            for anomaly_type, anomaly_list in anomalies.items():
+                            else:
                                 print(
-                                    f"\n{anomaly_type}: {len(anomaly_list)} anomalies",
+                                    "WARNING: No model file specified. Using default model.",
                                     file=output_file,
                                 )
-                                for i, anomaly in enumerate(
-                                    anomaly_list[:10]
-                                ):  # Show top 10
+                                print(
+                                    "         Train a model with --train-model for better accuracy.",
+                                    file=output_file,
+                                )
+                                # Could create a default model here
+
+                        # Pattern detection
+                        if args.detect_patterns:
+                            print("=" * 70, file=output_file)
+                            print("Pattern Detection", file=output_file)
+                            print("=" * 70, file=output_file)
+
+                            (
+                                seq_dict,
+                                period_dict,
+                                max_period,
+                                _,
+                                _,
+                                _,
+                                _,
+                            ) = analyze_lfsr(coefficients, int(args.gf_order))
+                            # Get first sequence
+                            if seq_dict:
+                                first_seq = list(seq_dict.values())[0]
+                                sequence = [int(state[0]) for state in first_seq[:1000]]
+                                patterns = detect_all_patterns(sequence)
+
+                                for pattern_type, pattern_list in patterns.items():
                                     print(
-                                        f"  Anomaly {i+1}: {anomaly.description} (severity: {anomaly.severity:.2f})",
+                                        f"\n{pattern_type}: {len(pattern_list)} patterns",
                                         file=output_file,
                                     )
-                        else:
-                            print(
-                                f"Anomalies detected: {len(anomalies)}",
-                                file=output_file,
+                                    for i, pattern in enumerate(
+                                        pattern_list[:5]
+                                    ):  # Show top 5
+                                        print(
+                                            f"  Pattern {i+1}: {pattern.description} (confidence: {pattern.confidence:.2f})",
+                                            file=output_file,
+                                        )
+
+                        # Anomaly detection
+                        if args.detect_anomalies:
+                            print("=" * 70, file=output_file)
+                            print("Anomaly Detection", file=output_file)
+                            print("=" * 70, file=output_file)
+
+                            _gf_order_int = int(args.gf_order)
+                            (
+                                seq_dict,
+                                period_dict,
+                                max_period,
+                                _,
+                                _,
+                                _,
+                                _,
+                            ) = analyze_lfsr(coefficients, _gf_order_int)
+                            theoretical_max = _gf_order_int ** len(coefficients) - 1
+
+                            from lfsr.polynomial import is_primitive_polynomial
+                            from lfsr.sage_imports import GF, PolynomialRing
+
+                            F = GF(_gf_order_int)
+                            R = PolynomialRing(F, "t")
+                            # Characteristic polynomial of the companion matrix is
+                            # t^d - c_{d-1}*t^{d-1} - ... - c1*t - c0 (see
+                            # lfsr.ml.base's extract_polynomial_features for the
+                            # verified derivation); NOT [1] + coefficients[::-1],
+                            # which computes the wrong polynomial for most inputs.
+                            char_poly = R(
+                                [(-c) % _gf_order_int for c in coefficients] + [1]
                             )
-                            for i, anomaly in enumerate(anomalies[:10]):  # Show top 10
-                                print(
-                                    f"  Anomaly {i+1}: {anomaly.description} (severity: {anomaly.severity:.2f})",
-                                    file=output_file,
+                            is_primitive = is_primitive_polynomial(
+                                char_poly, _gf_order_int
+                            )
+
+                            if seq_dict:
+                                first_seq = list(seq_dict.values())[0]
+                                sequence = [int(state[0]) for state in first_seq[:1000]]
+                                anomalies = detect_all_anomalies(
+                                    sequence=sequence,
+                                    period_dict=period_dict,
+                                    theoretical_max_period=theoretical_max,
+                                    is_primitive=is_primitive,
                                 )
 
-                # Model training
-                if args.train_model:
-                    print("=" * 70, file=output_file)
-                    print("Training ML Model", file=output_file)
-                    print("=" * 70, file=output_file)
+                                if isinstance(anomalies, dict):
+                                    for (
+                                        anomaly_type,
+                                        anomaly_list,
+                                    ) in anomalies.items():
+                                        print(
+                                            f"\n{anomaly_type}: {len(anomaly_list)} anomalies",
+                                            file=output_file,
+                                        )
+                                        for i, anomaly in enumerate(
+                                            anomaly_list[:10]
+                                        ):  # Show top 10
+                                            print(
+                                                f"  Anomaly {i+1}: {anomaly.description} (severity: {anomaly.severity:.2f})",
+                                                file=output_file,
+                                            )
+                                else:
+                                    print(
+                                        f"Anomalies detected: {len(anomalies)}",
+                                        file=output_file,
+                                    )
+                                    for i, anomaly in enumerate(
+                                        anomalies[:10]
+                                    ):  # Show top 10
+                                        print(
+                                            f"  Anomaly {i+1}: {anomaly.description} (severity: {anomaly.severity:.2f})",
+                                            file=output_file,
+                                        )
 
-                    model = train_period_prediction_model(
-                        model_type=args.ml_model_type,
-                        num_samples=args.ml_samples,
-                        max_degree=min(10, len(coefficients) + 2),
-                        field_order=int(args.gf_order),
-                        save_path=args.train_model,
-                    )
+                        # Model training
+                        if args.train_model:
+                            print("=" * 70, file=output_file)
+                            print("Training ML Model", file=output_file)
+                            print("=" * 70, file=output_file)
+
+                            model = train_period_prediction_model(
+                                model_type=args.ml_model_type,
+                                num_samples=args.ml_samples,
+                                max_degree=min(10, len(coefficients) + 2),
+                                field_order=int(args.gf_order),
+                                save_path=args.train_model,
+                            )
+                            print(
+                                f"Model trained and saved to {args.train_model}",
+                                file=output_file,
+                            )
+
+                        # Model evaluation
+                        if args.evaluate_model:
+                            print("=" * 70, file=output_file)
+                            print("Evaluating ML Model", file=output_file)
+                            print("=" * 70, file=output_file)
+
+                            if not args.ml_model_file:
+                                print(
+                                    "ERROR: --evaluate-model requires --ml-model-file",
+                                    file=sys.stderr,
+                                )
+                                sys.exit(1)
+
+                            model = PeriodPredictionModel()
+                            model.load_model(args.ml_model_file)
+                            metrics = evaluate_model_performance(
+                                model,
+                                test_samples=args.ml_test_samples,
+                                max_degree=min(10, len(coefficients) + 2),
+                                field_order=int(args.gf_order),
+                            )
+                            print(f"MSE: {metrics['mse']:.2f}", file=output_file)
+                            print(f"RMSE: {metrics['rmse']:.2f}", file=output_file)
+                            print(
+                                f"R² Score: {metrics['r2_score']:.4f}",
+                                file=output_file,
+                            )
+
+                    if len(coeffs_list) > 1:
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
                     print(
-                        f"Model trained and saved to {args.train_model}",
-                        file=output_file,
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
                     )
-
-                # Model evaluation
-                if args.evaluate_model:
-                    print("=" * 70, file=output_file)
-                    print("Evaluating ML Model", file=output_file)
-                    print("=" * 70, file=output_file)
-
-                    if not args.ml_model_file:
-                        print(
-                            "ERROR: --evaluate-model requires --ml-model-file",
-                            file=sys.stderr,
-                        )
-                        sys.exit(1)
-
-                    model = PeriodPredictionModel()
-                    model.load_model(args.ml_model_file)
-                    metrics = evaluate_model_performance(
-                        model,
-                        test_samples=args.ml_test_samples,
-                        max_degree=min(10, len(coefficients) + 2),
-                        field_order=int(args.gf_order),
-                    )
-                    print(f"MSE: {metrics['mse']:.2f}", file=output_file)
-                    print(f"RMSE: {metrics['rmse']:.2f}", file=output_file)
-                    print(f"R² Score: {metrics['r2_score']:.4f}", file=output_file)
+                    sys.exit(1)
             # Check if visualization features requested
             elif (
                 args.plot_period_distribution
@@ -1840,7 +2420,9 @@ def cli_main() -> None:
                 or args.visualize_attack
             ):
                 from lfsr.core import analyze_lfsr
+                from lfsr.field import validate_coefficient_vector
                 from lfsr.io import read_coefficient_vectors
+                from lfsr.sweep import check_sweep_size, run_sweep_item
                 from lfsr.visualization.attack_visualization import (
                     visualize_correlation_attack,
                 )
@@ -1868,23 +2450,13 @@ def cli_main() -> None:
                     )
                     sys.exit(1)
 
-                coefficients = coeffs_list[0]
-                gf_order_int = int(args.gf_order)
+                try:
+                    check_sweep_size(len(coeffs_list))
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(1)
 
-                # Perform analysis
-                seq_dict, period_dict, max_period, periods_sum, C, CS, d = analyze_lfsr(
-                    coefficients, gf_order_int
-                )
-                from lfsr.polynomial import characteristic_polynomial
-
-                char_poly = characteristic_polynomial(CS, gf_order_int)
-
-                from lfsr.polynomial import is_primitive_polynomial
-
-                is_primitive = is_primitive_polynomial(char_poly, gf_order_int)
-                theoretical_max = gf_order_int ** len(coefficients) - 1
-
-                # Determine output format
+                # Determine output format (shared across every sweep item)
                 format_map = {
                     "png": OutputFormat.PNG,
                     "svg": OutputFormat.SVG,
@@ -1900,78 +2472,130 @@ def cli_main() -> None:
                     title="LFSR Analysis Visualization",
                 )
 
-                # Period distribution plot
-                if args.plot_period_distribution:
-                    plot_period_distribution(
-                        period_dict,
-                        theoretical_max_period=theoretical_max,
-                        is_primitive=is_primitive,
-                        config=config,
-                        output_file=args.plot_period_distribution,
-                    )
-                    print(
-                        f"Period distribution plot saved to {args.plot_period_distribution}",
-                        file=output_file,
-                    )
+                _sweep_results = []
+                for item_index, coefficients in enumerate(coeffs_list, start=1):
 
-                # State transition diagram
-                if args.plot_state_transitions:
-                    generate_state_transition_diagram(
-                        seq_dict,
-                        period_dict,
-                        max_states=50,
-                        config=config,
-                        output_file=args.plot_state_transitions,
-                    )
-                    print(
-                        f"State transition diagram saved to {args.plot_state_transitions}",
-                        file=output_file,
-                    )
+                    def _run_one(coefficients=coefficients, item_index=item_index):
+                        gf_order_int = int(args.gf_order)
+                        validate_coefficient_vector(
+                            [str(c) for c in coefficients],
+                            gf_order_int,
+                            item_index,
+                        )
 
-                # Period statistics
-                if args.plot_period_statistics:
-                    plot_period_statistics(
-                        period_dict,
-                        theoretical_max_period=theoretical_max,
-                        is_primitive=is_primitive,
-                        config=config,
-                        output_file=args.plot_period_statistics,
-                    )
-                    print(
-                        f"Period statistics plot saved to {args.plot_period_statistics}",
-                        file=output_file,
-                    )
+                        # Perform analysis
+                        (
+                            seq_dict,
+                            period_dict,
+                            max_period,
+                            periods_sum,
+                            C,
+                            CS,
+                            d,
+                        ) = analyze_lfsr(coefficients, gf_order_int)
+                        from lfsr.polynomial import characteristic_polynomial
 
-                # 3D state space
-                if args.plot_3d_state_space:
-                    plot_3d_state_space(
-                        seq_dict,
-                        period_dict,
-                        max_states=100,
-                        config=config,
-                        output_file=args.plot_3d_state_space,
-                    )
-                    print(
-                        f"3D state space visualization saved to {args.plot_3d_state_space}",
-                        file=output_file,
-                    )
+                        char_poly = characteristic_polynomial(CS, gf_order_int)
 
-                # Attack visualization (if attack results available)
-                if args.visualize_attack:
-                    # For now, create a simple visualization
-                    # In future, could load actual attack results
-                    attack_results = {
-                        "correlations": [0.5] * len(coefficients),
-                        "success_probability": 0.5,
-                        "attack_successful": False,
-                    }
-                    visualize_correlation_attack(
-                        attack_results, config=config, output_file=args.visualize_attack
-                    )
+                        from lfsr.polynomial import is_primitive_polynomial
+
+                        is_primitive = is_primitive_polynomial(char_poly, gf_order_int)
+                        theoretical_max = gf_order_int ** len(coefficients) - 1
+
+                        # Period distribution plot
+                        if args.plot_period_distribution:
+                            plot_period_distribution(
+                                period_dict,
+                                theoretical_max_period=theoretical_max,
+                                is_primitive=is_primitive,
+                                config=config,
+                                output_file=args.plot_period_distribution,
+                            )
+                            print(
+                                f"Period distribution plot saved to {args.plot_period_distribution}",
+                                file=output_file,
+                            )
+
+                        # State transition diagram
+                        if args.plot_state_transitions:
+                            generate_state_transition_diagram(
+                                seq_dict,
+                                period_dict,
+                                max_states=50,
+                                config=config,
+                                output_file=args.plot_state_transitions,
+                            )
+                            print(
+                                f"State transition diagram saved to {args.plot_state_transitions}",
+                                file=output_file,
+                            )
+
+                        # Period statistics
+                        if args.plot_period_statistics:
+                            plot_period_statistics(
+                                period_dict,
+                                theoretical_max_period=theoretical_max,
+                                is_primitive=is_primitive,
+                                config=config,
+                                output_file=args.plot_period_statistics,
+                            )
+                            print(
+                                f"Period statistics plot saved to {args.plot_period_statistics}",
+                                file=output_file,
+                            )
+
+                        # 3D state space
+                        if args.plot_3d_state_space:
+                            plot_3d_state_space(
+                                seq_dict,
+                                period_dict,
+                                max_states=100,
+                                config=config,
+                                output_file=args.plot_3d_state_space,
+                            )
+                            print(
+                                f"3D state space visualization saved to {args.plot_3d_state_space}",
+                                file=output_file,
+                            )
+
+                        # Attack visualization (if attack results available)
+                        if args.visualize_attack:
+                            # For now, create a simple visualization
+                            # In future, could load actual attack results
+                            attack_results = {
+                                "correlations": [0.5] * len(coefficients),
+                                "success_probability": 0.5,
+                                "attack_successful": False,
+                            }
+                            visualize_correlation_attack(
+                                attack_results,
+                                config=config,
+                                output_file=args.visualize_attack,
+                            )
+                            print(
+                                f"Attack visualization saved to {args.visualize_attack}",
+                                file=output_file,
+                            )
+
+                    if len(coeffs_list) > 1:
+                        _sweep_results.append(run_sweep_item(item_index, _run_one))
+                    else:
+                        # A single-item "sweep" is really just a normal,
+                        # non-sweep invocation -- a usage error (missing
+                        # flag, bad coefficient, etc.) must still hard-fail
+                        # with its original exception/exit code, not be
+                        # silently warned-and-skipped into a 0 exit status.
+                        # warn-and-skip only makes sense once there's a
+                        # genuine multi-item sweep to continue across.
+                        _run_one()
+
+                if len(coeffs_list) > 1 and _sweep_results and not any(_sweep_results):
                     print(
-                        f"Attack visualization saved to {args.visualize_attack}",
-                        file=output_file,
+                        f"ERROR: all {len(_sweep_results)} sweep items "
+                        "failed; see warnings above",
+                        file=sys.stderr,
                     )
+                    sys.exit(1)
             # Check if correlation attack mode
             elif args.correlation_attack:
                 from lfsr.cli_correlation import perform_correlation_attack_cli

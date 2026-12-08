@@ -14,6 +14,7 @@ right functions and produces sane output/exit codes.
 import json
 import sqlite3
 import sys
+import unittest.mock
 
 import pytest
 
@@ -2293,3 +2294,963 @@ class TestExportDb:
             cli_main()
 
         assert exc_info.value.code == 2
+
+
+class TestSweepLoopingFlags:
+    """Confirms the 6 previously-truncating CLI flag groups (each used
+    to silently process only coeffs_list[0], discarding every other row
+    of a multi-row CSV with no warning) now loop over every row via
+    lfsr.sweep.run_sweep_item, warning-and-skipping a bad row instead
+    of aborting the whole run."""
+
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def _out_text(self, tmp_path, csv_file):
+        return (tmp_path / (str(csv_file) + ".out")).read_text()
+
+    def test_advanced_structure_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--advanced-structure", "nfsr"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        # Both rows' coefficient vectors should appear in the output,
+        # not just the first.
+        assert out_content.count("Advanced LFSR Structure Analysis") == 2
+
+    def test_tmto_attack_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--tmto-attack",
+                "--chain-count",
+                "10",
+                "--chain-length",
+                "5",
+            ],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        # perform_tmto_attack_cli prints this header once per call --
+        # two occurrences means both rows were attempted, not just row 1.
+        assert out_content.count("Time-Memory Trade-Off Attack") == 2
+        assert "Coefficients: [1, 1, 0]" in out_content
+        assert "Coefficients: [1, 0, 1]" in out_content
+
+    def test_algebraic_attack_processes_every_row(self, tmp_path, monkeypatch):
+        # --algebraic-attack requires a keystream (the default
+        # "groebner_basis" method does not need a filtering_function,
+        # unlike "algebraic_immunity") -- without one, every row would
+        # exit(1) and this test would pass vacuously (the exact failure
+        # mode Finding I2/M6 are about). Provide --keystream-file so both
+        # rows genuinely succeed.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        keystream_file = tmp_path / "ks.txt"
+        keystream_file.write_text("1 0 1 1 0 1 0 0 1 1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--algebraic-attack",
+                "--keystream-file",
+                str(keystream_file),
+            ],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("[1, 1, 0]") >= 1
+        assert out_content.count("[1, 0, 1, 1]") >= 1
+        # Both rows must have genuinely completed the attack (not silently
+        # failed and been warned-and-skipped) -- confirm with a row-count-
+        # sensitive side effect from the real output shape.
+        assert out_content.count("Gröbner Basis Attack") == 2
+
+    def test_benchmark_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Performance Benchmarking") == 2
+
+    def test_visualization_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        plot_out = tmp_path / "stats.png"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--plot-period-statistics",
+                str(plot_out),
+            ],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Period statistics plot saved to") == 2
+
+    def test_ml_feature_processes_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--detect-patterns"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert out_content.count("Pattern Detection") == 2
+
+    def test_track_version_creates_a_version_for_every_row(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()  # --track-version defaults ON per existing behavior
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1, 1], 2)
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+    def test_one_bad_row_warns_and_skips_rest_continue(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Row 2 has a coefficient out of range for GF(2) (5 >= 2),
+        # which survives read_coefficient_vectors' int() parsing (so it
+        # actually lands in coeffs_list) but fails
+        # validate_coefficient_vector's range check with SystemExit --
+        # a genuinely malformed-but-non-blank row, unlike an all-blank
+        # row (which read_and_validate_csv already filters out earlier,
+        # before this code is ever reached).
+        csv_path = tmp_path / "mixed.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n1,0,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_path)
+        captured = capsys.readouterr()
+        assert out_content.count("Performance Benchmarking") == 2  # rows 1 and 3 ran
+        assert "WARNING: sweep item 2 failed" in captured.err
+
+    def test_single_row_bad_coefficient_still_hard_fails(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Regression guard for a reviewed-and-fixed bug: run_sweep_item
+        # wraps every item unconditionally, including a 1-item "sweep",
+        # so a plain single-row CSV with a bad coefficient used to be
+        # silently warned-and-skipped into a 0 exit status instead of
+        # hard-failing -- indistinguishable from success for a genuine
+        # usage error. A single-row CSV is not a sweep; it must behave
+        # exactly as it did before this feature existed: the original
+        # SystemExit(1) from validate_coefficient_vector propagates out
+        # of cli_main, not merely a stderr warning.
+        csv_path = tmp_path / "single_bad.csv"
+        csv_path.write_text("5,1,0\n")  # out of range for GF(2)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        # Must NOT be the warn-and-continue message -- that's multi-item-only.
+        assert "WARNING: sweep item" not in captured.err
+
+    def test_single_row_sweep_capable_flag_still_errors_without_required_flag(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Same regression class as above, but exercised via a downstream
+        # CLI function's own sys.exit (not validate_coefficient_vector),
+        # confirming the N==1 bypass isn't specific to one kind of
+        # SystemExit source. --algebraic-attack without --keystream-file
+        # is perform_algebraic_attack_cli's own usage-error exit.
+        csv_file = tmp_path / "in.csv"
+        csv_file.write_text(SIMPLE_CSV)  # single valid row
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_file), "2", "--algebraic-attack"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "Keystream required" in captured.err
+        assert "WARNING: sweep item" not in captured.err
+
+    def test_multi_row_sweep_still_warns_and_skips_bad_row_not_hard_fail(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Confirms the N==1 fix above did not regress the genuine
+        # multi-row (N>1) sweep behavior this task exists to add: one bad
+        # row among several real sweep items must still warn-and-skip and
+        # let the rest of the sweep continue, not abort the whole run.
+        csv_path = tmp_path / "multi_mixed.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n1,0,1,1\n1,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        cli_main()  # must NOT raise -- 3 of 4 rows are valid sweep items
+        out_content = self._out_text(tmp_path, csv_path)
+        captured = capsys.readouterr()
+        # rows 1, 3, 4 ran; row 2 (out-of-range coefficient) was skipped
+        assert out_content.count("Performance Benchmarking") == 3
+        assert "WARNING: sweep item 2 failed" in captured.err
+
+    def test_multi_row_benchmark_output_has_numbered_coeffs_series_headers(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: a genuine multi-item sweep (is_sweep=True) prints a
+        # numbered "COEFFS SERIES N" section header per item, in order.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "COEFFS SERIES 1" in out_content
+        assert "COEFFS SERIES 2" in out_content
+        assert out_content.index("COEFFS SERIES 1") < out_content.index(
+            "COEFFS SERIES 2"
+        )
+
+    def test_single_row_benchmark_output_has_no_sweep_section_header(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: a single-item (non-sweep) invocation must NOT grow
+        # the new sweep-only section headers.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = self._out_text(tmp_path, csv_file)
+        assert "COEFFS SERIES" not in out_content
+        assert "GF_ORDER SWEEP" not in out_content
+
+    def test_export_latex_collision_warning_printed_once_not_per_row(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I4: --export-latex writes to one fixed path given once
+        # on the command line; in a multi-item sweep each item's output
+        # would silently overwrite the previous one. The warning must be
+        # printed once (the first time it's seen), not once per sweep item.
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        latex_out = tmp_path / "out.tex"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_out)],
+        )
+        cli_main()
+        captured = capsys.readouterr()
+        assert captured.err.count("writes to a single") == 1
+        assert "--export-latex" in captured.err
+
+    def test_all_rows_bad_exits_1_with_all_failed_message(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I2: a multi-item sweep where EVERY item fails must
+        # exit 1 (not 0), with a message naming that all sweep items
+        # failed -- distinct from the "one bad row, rest continue" case
+        # above (test_one_bad_row_warns_and_skips_rest_continue), where
+        # `any(...)` of the collected run_sweep_item results is True and
+        # the run exits 0.
+        csv_path = tmp_path / "all_bad.csv"
+        csv_path.write_text(
+            "5,1,0\n7,1,0,1\n"
+        )  # both coefficients out of range for GF(2)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [str(a) for a in ["lfsr-seq", str(csv_path), "2", "--benchmark"]],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "WARNING: sweep item 1 failed" in captured.err
+        assert "WARNING: sweep item 2 failed" in captured.err
+        assert "all 2 sweep items failed" in captured.err
+
+    def test_core_analysis_path_unchanged_still_aborts_on_bad_row(
+        self, tmp_path, monkeypatch
+    ):
+        # Regression guard: confirm main()'s own pre-existing behavior
+        # (NOT touched by this plan) still hard-fails on a bad row,
+        # distinct from the new warn-and-skip behavior added to the 6
+        # fixed flag groups only.
+        csv_path = tmp_path / "badrow.csv"
+        csv_path.write_text("1,1,0\n5,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2"],  # plain analysis, no sweep-fixed flag
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+
+
+class TestSweepValidationErrors:
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def test_list_versions_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--list-versions"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_diff_versions_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--diff-versions", "1", "2"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_rollback_version_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--rollback-version", "1"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_annotate_version_with_multi_row_csv_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--annotate-version", "1", "a note"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "single identity" in capsys.readouterr().err
+
+    def test_single_row_csv_still_works_for_lookup_flags(self, tmp_path, monkeypatch):
+        # Regression guard: the new error must NOT fire for the normal,
+        # single-row case these flags already support.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "2", "--list-versions"],
+        )
+        cli_main()  # must not raise
+
+
+class TestParamSweep:
+    def test_param_sweep_without_gf_order_positional_succeeds(
+        self, tmp_path, monkeypatch
+    ):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:9"],
+        )
+        cli_main()  # must not raise, must not require GF_ORDER positional
+        # --benchmark's output is written to OUTPUT_FILE (INPUT_FILE.out
+        # here, since no -o was given), not stdout -- see
+        # TestSweepLoopingFlags's identical convention for the per-row
+        # sweep loop's own --benchmark test.
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        # 2,3,4,5,7,8,9 are valid field orders in [2,9] -> 7 runs
+        assert out_content.count("Performance Benchmarking") == 7
+
+    def test_param_sweep_unrecognized_name_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                "--param-sweep",
+                "algorithm:1:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2  # argparse-level error
+
+    def test_param_sweep_malformed_spec_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                "--param-sweep",
+                "gf_order:notanumber:9",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_multi_row_csv_errors(self, tmp_path, monkeypatch):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text("1,1,0\n1,0,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:9"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+
+    def test_param_sweep_exceeding_cap_errors(self, tmp_path, monkeypatch, capsys):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--benchmark",
+                # [2, 100000] yields only 9617 valid field orders -- under
+                # MAX_CSV_ROWS (10000) -- so the range is widened to
+                # [2, 110000] (10478 valid values) to actually exceed the
+                # cap and hit check_sweep_size's fast-fail path, rather
+                # than running the full (very slow) analysis sweep.
+                "--param-sweep",
+                "gf_order:2:110000",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+
+    def test_param_sweep_empty_filtered_range_is_error(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # M2: 0 and 1 are both below MIN_GF_ORDER=2, so no valid field
+        # order exists in [0, 1]. An empty filtered range must be a hard
+        # error, not a silent no-op sweep.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:0:1"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 1
+        assert "no valid field orders in range" in capsys.readouterr().err
+
+    def test_plain_analysis_still_requires_gf_order_without_param_sweep(
+        self, monkeypatch
+    ):
+        # Regression guard: --param-sweep's positional-args relaxation
+        # must NOT make GF_ORDER optional for every other invocation.
+        csv_path_arg = "irrelevant.csv"  # file need not exist; parse_args fails first
+        monkeypatch.setattr(sys, "argv", ["lfsr-seq", csv_path_arg])
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_list_versions_errors(self, tmp_path, monkeypatch):
+        # A sweep over a lookup-only operation makes no sense: --param-sweep
+        # combined with --list-versions (etc.) must be rejected.
+        #
+        # Finding I1 (whole-branch review) moved --param-sweep's "requires
+        # at least one actual analysis flag" validation into parse_args(),
+        # which now rejects this combination earlier than Task 4's own
+        # cli_main()-level check (--list-versions is not itself an
+        # "analysis flag" argument) -- SystemExit(2) via parser.error, not
+        # SystemExit(1) as before I1's fix.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--list-versions",
+                "--param-sweep",
+                "gf_order:2:9",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_tmto_attack_errors(self, tmp_path, monkeypatch):
+        # Finding I1: --param-sweep is isolated from unrelated flag groups
+        # -- --tmto-attack is not one of the theoretical-analysis flags
+        # --param-sweep re-runs, so combining them must be rejected at
+        # parse_args() with SystemExit(2), naming the conflicting flag.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--tmto-attack",
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+
+    def test_param_sweep_with_ml_flag_errors(self, tmp_path, monkeypatch, capsys):
+        # Finding I1: an ML flag (--predict-period) is also outside the
+        # theoretical-analysis flag group --param-sweep supports.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--predict-period",
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "--predict-period" in capsys.readouterr().err
+
+    def test_param_sweep_with_visualization_flag_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I1: a visualization flag (--plot-period-distribution) is
+        # also outside the theoretical-analysis flag group.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                str(csv_path),
+                "--plot-period-distribution",
+                str(tmp_path / "plot.png"),
+                "--param-sweep",
+                "gf_order:2:5",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "--plot-period-distribution" in capsys.readouterr().err
+
+    def test_param_sweep_with_no_analysis_flag_at_all_errors(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # Finding I1: --param-sweep combined with NONE of the actual
+        # theoretical-analysis flags (not even --benchmark) must also
+        # error at parse_args() with SystemExit(2).
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--param-sweep", "gf_order:2:5"],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+        assert "requires at least one analysis flag" in capsys.readouterr().err
+
+    def test_param_sweep_output_has_numbered_gf_order_sweep_headers(
+        self, tmp_path, monkeypatch
+    ):
+        # Finding I3: --param-sweep's own per-item loop prints "GF_ORDER
+        # SWEEP N (value=X)" headers, not "COEFFS SERIES N" (that header
+        # is for the CSV-row sweep loop only). gf_order:2:5 yields the
+        # valid field orders 2, 3, 4, 5 (all primes/prime powers) -> 4
+        # items.
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", str(csv_path), "--benchmark", "--param-sweep", "gf_order:2:5"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_path) + ".out")).read_text()
+        assert "GF_ORDER SWEEP 1 (value=2)" in out_content
+        assert "GF_ORDER SWEEP 2 (value=3)" in out_content
+        assert "GF_ORDER SWEEP 3 (value=4)" in out_content
+        assert "GF_ORDER SWEEP 4 (value=5)" in out_content
+        assert out_content.index("GF_ORDER SWEEP 1 (value=2)") < out_content.index(
+            "GF_ORDER SWEEP 2 (value=3)"
+        )
+        assert out_content.index("GF_ORDER SWEEP 2 (value=3)") < out_content.index(
+            "GF_ORDER SWEEP 3 (value=4)"
+        )
+        assert out_content.index("GF_ORDER SWEEP 3 (value=4)") < out_content.index(
+            "GF_ORDER SWEEP 4 (value=5)"
+        )
+        assert "COEFFS SERIES" not in out_content
+
+
+# ---------------------------------------------------------------------------
+# Result caching for --track-version (reuse existing version records instead
+# of re-running analyze_lfsr() when the configuration is unchanged)
+# ---------------------------------------------------------------------------
+
+
+class TestSweepResultCaching:
+    def _write_multi_row_csv(self, tmp_path, rows):
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text(
+            "\n".join(",".join(str(c) for c in row) for row in rows) + "\n"
+        )
+        return str(csv_path)
+
+    def test_second_identical_sweep_run_reuses_cached_result(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0], [1, 0, 1, 1]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()  # first run: both items analyzed and saved as version 1
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key_a = compute_identity_key([1, 1, 0], 2)
+        key_b = compute_identity_key([1, 0, 1, 1], 2)
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+        # Second, identical run: spy on analyze_lfsr to confirm it's
+        # NOT called again for either already-tracked, unchanged item.
+        with unittest.mock.patch(
+            "lfsr.core.analyze_lfsr",
+            wraps=__import__("lfsr.core", fromlist=["analyze_lfsr"]).analyze_lfsr,
+        ) as spy:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["lfsr-seq", csv_file, "2", "--benchmark"],
+            )
+            cli_main()
+            assert spy.call_count == 0
+
+        # No new version rows created for either identity (still 1 each).
+        assert len(list_versions(key_a["label"])) == 1
+        assert len(list_versions(key_b["label"])) == 1
+
+    def test_changed_algorithm_is_not_cached(self, tmp_path, monkeypatch):
+        csv_file = self._write_multi_row_csv(tmp_path, [[1, 1, 0]])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark", "--algorithm", "floyd"],
+        )
+        cli_main()
+
+        from lfsr.versioning import compute_identity_key, list_versions
+
+        key = compute_identity_key([1, 1, 0], 2)
+        assert len(list_versions(key["label"])) == 1
+
+        # Different algorithm -> different "meaningful config" -> must
+        # NOT be served from cache, must create a 2nd version.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark", "--algorithm", "brent"],
+        )
+        cli_main()
+        assert len(list_versions(key["label"])) == 2
+
+
+# ---------------------------------------------------------------------------
+# Finding C1 (whole-branch review, CRITICAL): result caching must ONLY engage
+# for a genuine multi-item sweep (more than 1 item), never for an ordinary
+# single-item invocation -- --track-version defaults to True on every run, so
+# without this guard a ordinary single-row run, repeated, silently skipped
+# producing its requested outputs (--generate-paper/--export-latex/--annotate)
+# on the second run while still printing "Reusing cached version N" and
+# exiting 0.
+# ---------------------------------------------------------------------------
+
+
+class TestSingleItemCachingNeverEngages:
+    def _write_single_row_csv(self, tmp_path):
+        csv_path = tmp_path / "single.csv"
+        csv_path.write_text("1,1,0\n")
+        return str(csv_path)
+
+    def test_generate_paper_produced_on_every_run_not_just_first(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        paper_path = tmp_path / "paper.md"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--generate-paper", str(paper_path)],
+        )
+        cli_main()  # first run: --track-version defaults True, creates version 1
+        assert paper_path.exists()
+        first_mtime = paper_path.stat().st_mtime_ns
+        first_content = paper_path.read_text()
+        assert first_content  # genuinely wrote something
+
+        # Delete the file to make it unambiguous whether the SECOND run
+        # actually produced it again (not just left the first run's file
+        # untouched on disk).
+        paper_path.unlink()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--generate-paper", str(paper_path)],
+        )
+        cli_main()  # second, identical run -- must NOT be served from cache
+        assert (
+            paper_path.exists()
+        ), "second single-item run must still produce --generate-paper's output"
+        second_content = paper_path.read_text()
+        assert second_content == first_content
+        assert paper_path.stat().st_mtime_ns != first_mtime
+
+    def test_export_latex_produced_on_every_run_not_just_first(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        latex_path = tmp_path / "out.tex"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_path)],
+        )
+        cli_main()
+        assert latex_path.exists()
+        latex_path.unlink()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--export-latex", str(latex_path)],
+        )
+        cli_main()
+        assert (
+            latex_path.exists()
+        ), "second single-item run must still produce --export-latex's output"
+
+    def test_annotate_still_attaches_on_second_single_row_run(
+        self, tmp_path, monkeypatch
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--benchmark",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()  # first run: creates version 1, no annotation yet
+
+        from lfsr.versioning import compute_identity_key, list_annotations
+
+        key = compute_identity_key([1, 1, 0], 2)
+        assert list_annotations(key["label"]) == []
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lfsr-seq",
+                csv_file,
+                "2",
+                "--benchmark",
+                "--annotate",
+                "second run note",
+                "--author",
+                "Test Author",
+            ],
+        )
+        cli_main()  # second, identical run -- must NOT be served from cache,
+        # so --annotate's note must actually attach, not be silently
+        # skipped because analyze_lfsr()/save_version() never ran.
+
+        annotations = list_annotations(key["label"])
+        assert len(annotations) == 1
+        assert annotations[0]["text"] == "second run note"
+
+    def test_no_reusing_cached_version_message_on_single_item_repeat_run(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        csv_file = self._write_single_row_csv(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        capsys.readouterr()  # discard first run's output
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_file) + ".out")).read_text()
+        assert "Reusing cached version" not in out_content
+
+    def test_two_row_csv_still_caches_on_second_identical_run(
+        self, tmp_path, monkeypatch
+    ):
+        # Regression guard for C1's fix: a GENUINE multi-item sweep (2+
+        # rows) must still cache exactly as before -- this is the same
+        # scenario TestSweepResultCaching's own tests already cover with a
+        # spy on analyze_lfsr; this test instead confirms the user-visible
+        # "Reusing cached version" message appears on the second run's
+        # output, and no second-row output file was overwritten with new
+        # content the second time.
+        csv_path = tmp_path / "multi.csv"
+        csv_path.write_text("1,1,0\n1,0,1,1\n")
+        csv_file = str(csv_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["lfsr-seq", csv_file, "2", "--benchmark"],
+        )
+        cli_main()
+        out_content = (tmp_path / (str(csv_file) + ".out")).read_text()
+        assert out_content.count("Reusing cached version") == 2

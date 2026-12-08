@@ -60,6 +60,40 @@ def validate_gf_order(gf_order_str: str) -> int:
     sys.exit(1)
 
 
+def is_valid_gf_order(n: int) -> bool:
+    """
+    Check whether n is a valid field order (prime or prime power),
+    without raising or exiting.
+
+    This is validate_gf_order()'s own prime/prime-power rule,
+    restructured as a pure boolean predicate for callers that need to
+    silently filter a range of candidate values (e.g. a parameter
+    sweep) rather than hard-fail on the first invalid one.
+
+    Args:
+        n: Candidate field order
+
+    Returns:
+        True if n is a prime or a supported prime power, False
+        otherwise (including for n below MIN_GF_ORDER).
+    """
+    if n < MIN_GF_ORDER:
+        return False
+
+    if is_prime(n):
+        return True
+
+    if n <= MAX_PRIME_POWER_LIMIT:
+        for p in primes(2, int(sqrt(n)) + 1):
+            power = p
+            while power < n:
+                power = power * p
+            if power == n:
+                return True
+
+    return False
+
+
 def validate_coefficient(
     coeff_str: str, gf_order: int, vector_num: int, position: int
 ) -> int:
